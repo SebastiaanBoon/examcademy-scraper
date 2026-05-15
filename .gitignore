@@ -1,0 +1,10 @@
+config.json
+brons/
+silver/
+image_fixups.json
+exam_app.db
+Practice Exam/exam_app.db
+*.pyc
+__pycache__/
+.vscode/
+.claude/
