@@ -1,4 +1,8 @@
+import functools
 import json
+import os
+import sys
+import time
 import random
 import re
 import sqlite3
@@ -661,3 +665,18 @@ class ExamDB:
         if not hasattr(self, "_cached_qcodes"):
             self.prepare_question_codes()
         return self._cached_qcodes
+
+
+if os.environ.get("EXAM_TIMING"):
+    def _wrap(name, fn):
+        @functools.wraps(fn)
+        def inner(*a, **k):
+            t = time.perf_counter()
+            try:
+                return fn(*a, **k)
+            finally:
+                print(f"[timing] db.{name} {(time.perf_counter() - t) * 1000:.1f}ms", file=sys.stdout, flush=True)
+        return inner
+
+    for _n in [n for n, v in list(vars(ExamDB).items()) if callable(v) and not n.startswith("__") and n != "_sort_qcodes_numeric"]:
+        setattr(ExamDB, _n, _wrap(_n, getattr(ExamDB, _n)))

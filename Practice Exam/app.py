@@ -1,4 +1,7 @@
 import base64
+import contextlib
+import sys
+import time
 import html
 import mimetypes
 from functools import lru_cache
@@ -40,6 +43,18 @@ def _read_config_exam_slug() -> str:
 DEFAULT_EXAM_SLUG = _read_config_exam_slug()
 
 
+@contextlib.contextmanager
+def timed(label: str):
+    if not os.environ.get("EXAM_TIMING"):
+        yield
+        return
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"[timing] {label} {(time.perf_counter() - t) * 1000:.1f}ms", file=sys.stdout, flush=True)
+
+
 def _safe_index(options: List[str], value: str) -> Optional[int]:
     try:
         return options.index(value)
@@ -71,13 +86,17 @@ def _image_data_uri(resolved: str) -> str:
 
 
 def show_image(path_value: str, **kwargs: Any) -> None:
-    resolved = resolve_image(path_value)
+    with timed("show_image.resolve"):
+        resolved = resolve_image(path_value)
     if resolved:
         # Inline data URI: no separate /media request, which broke behind the App Service login.
-        st.markdown(
-            f"<img src='{_image_data_uri(resolved)}' alt='' style='max-width:100%;height:auto;display:block;margin:.4rem 0'>",
-            unsafe_allow_html=True,
-        )
+        with timed("show_image.encode"):
+            uri = _image_data_uri(resolved)
+        with timed(f"show_image.markdown({len(uri)//1024}KB)"):
+            st.markdown(
+                f"<img src='{uri}' alt='' style='max-width:100%;height:auto;display:block;margin:.4rem 0'>",
+                unsafe_allow_html=True,
+            )
     else:
         st.caption(f"Image not found: {Path(str(path_value).replace(chr(92), '/')).name}")
 
@@ -753,6 +772,7 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
     stats = db.get_round_stats(round_id, qcodes)
     st.markdown(progress_bar_html(stats, n) + chips_html(stats, n), unsafe_allow_html=True)
 
+    _t_nav = time.perf_counter()
     with st.expander(f"Question overview  ·  {idx + 1} of {n}", icon=":material/grid_view:"):
         f1, f2 = st.columns([3, 2], vertical_alignment="center")
         nav_filter = f1.segmented_control("Show", ["All", "Open", "Wrong", "Answered"], default="All",
@@ -776,13 +796,16 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
             if not visible:
                 st.caption("Nothing here.")
 
+    if os.environ.get("EXAM_TIMING"):
+        print(f"[timing] render.nav_overview {(time.perf_counter() - _t_nav) * 1000:.1f}ms", flush=True)
     # Question
-    with st.container(key="qcard"):
-        render_question_display(q, idx, n, answer_state(existing_answer))
+    with timed("render.question_display"):
+        with st.container(key="qcard"):
+            render_question_display(q, idx, n, answer_state(existing_answer))
 
     st.markdown("<div id='your-answer'></div>", unsafe_allow_html=True)
     shuffle_seed = f"{round_id}_{q['qcode']}" if session.get("shuffle_options") else None
-    with st.container(key="answers"):
+    with timed("render.answer_editor"), st.container(key="answers"):
         answer_payload = render_answer_editor(
             q, existing_answer, key_prefix=f"r{round_id}_{q['qcode']}", shuffle_seed=shuffle_seed
         )
@@ -840,6 +863,11 @@ def get_db(path: str) -> ExamDB:
 
 
 def main() -> None:
+    with timed("script.total"):
+        _main()
+
+
+def _main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="🧠", layout="centered", initial_sidebar_state="collapsed")
     st.markdown(CSS, unsafe_allow_html=True)
 
