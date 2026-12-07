@@ -1,4 +1,7 @@
+import base64
 import html
+import mimetypes
+from functools import lru_cache
 import json
 import os
 import random
@@ -61,10 +64,20 @@ def resolve_image(path_value: str) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=256)
+def _image_data_uri(resolved: str) -> str:
+    mime = mimetypes.guess_type(resolved)[0] or "image/png"
+    return f"data:{mime};base64," + base64.b64encode(Path(resolved).read_bytes()).decode("ascii")
+
+
 def show_image(path_value: str, **kwargs: Any) -> None:
     resolved = resolve_image(path_value)
     if resolved:
-        st.image(resolved, **kwargs)
+        # Inline data URI: no separate /media request, which broke behind the App Service login.
+        st.markdown(
+            f"<img src='{_image_data_uri(resolved)}' alt='' style='max-width:100%;height:auto;display:block;margin:.4rem 0'>",
+            unsafe_allow_html=True,
+        )
     else:
         st.caption(f"Image not found: {Path(str(path_value).replace(chr(92), '/')).name}")
 
@@ -256,7 +269,7 @@ def session_progress(db: ExamDB, session: Dict[str, Any]) -> Tuple[Optional[Dict
     round_row = db.get_round(int(session["id"]), int(session["current_round"]))
     if not round_row:
         return None, {"open": 0, "filled": 0, "checked": 0, "correct": 0, "wrong": 0}, 0
-    qcodes = [q["qcode"] for q in db.get_round_questions(int(round_row["id"]))]
+    qcodes = db.get_round_qcodes(int(round_row["id"]))
     return round_row, db.get_round_stats(int(round_row["id"]), qcodes), len(qcodes)
 
 
@@ -301,7 +314,9 @@ def render_question_display(question: Dict[str, Any], idx: int, n: int, state: s
         st.caption("Case study not available in the source")
 
     if question.get("question_html"):
-        clean_html = re.sub(r"<img[^>]*>", "", question["question_html"])
+        # Drop the hidden answer block completely, otherwise the answer letter shows up under the question.
+        clean_html = re.sub(r'<div class="answer-reveal".*', "", question["question_html"], flags=re.DOTALL)
+        clean_html = re.sub(r"<img[^>]*>", "", clean_html)
         clean_html = re.sub(r"<button[^>]*>\s*Hide Answer\s*</button>", "", clean_html, flags=re.IGNORECASE)
         clean_html = re.sub(r"<[^>]+>\s*Answer:\s*</[^>]+>", "", clean_html, flags=re.IGNORECASE)
         clean_html = re.sub(r"\bAnswer:\s*", "", clean_html, flags=re.IGNORECASE)
@@ -705,10 +720,9 @@ def render_round_completed(db: ExamDB, session: Dict[str, Any], current_round_no
 
 def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
     round_id = int(round_row["id"])
-    round_questions = db.get_round_questions(round_id)
-    qcodes = [q["qcode"] for q in round_questions]
+    qcodes = db.get_round_qcodes(round_id)
     answers = db.get_round_answers(round_id)
-    n = len(round_questions)
+    n = len(qcodes)
     if n == 0:
         st.info("This round has no questions.")
         return
@@ -721,7 +735,7 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
 
     idx = min(max(int(st.session_state.get("question_idx", 0)), 0), n - 1)
     st.session_state["question_idx"] = idx
-    q = round_questions[idx]
+    q = db.get_question(qcodes[idx])
     existing_answer = answers.get(q["qcode"], {})
 
     # Header
@@ -813,17 +827,23 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
             st.markdown(f"**Finish round {round_row['round_number']}?**")
             st.caption(f"{stats['open']} question(s) still open count as wrong. Wrong answers go to a new round.")
             if st.button("Finish and score", type="primary", width="stretch", key="submit_round"):
-                submit_and_check_round(db, session, round_row, round_questions)
+                submit_and_check_round(db, session, round_row, db.get_round_questions(round_id))
                 st.rerun()
 
 
 # ---------------------------------------------------------------- main
 
+@st.cache_resource
+def get_db(path: str) -> ExamDB:
+    """Create and migrate the database once per process, not on every rerun."""
+    return ExamDB(path)
+
+
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="🧠", layout="centered", initial_sidebar_state="collapsed")
     st.markdown(CSS, unsafe_allow_html=True)
 
-    db = ExamDB(str(DB_PATH))
+    db = get_db(str(DB_PATH))
     data_root = str(DEFAULT_DATA_ROOT)
     exam_slug = DEFAULT_EXAM_SLUG
     silver_path = DEFAULT_DATA_ROOT / "silver" / f"{exam_slug}_questions.json"

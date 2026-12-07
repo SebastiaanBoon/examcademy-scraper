@@ -419,24 +419,27 @@ class ExamDB:
                 (now, round_id),
             )
 
+    def get_round_qcodes(self, round_id: int) -> List[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT qcode FROM round_questions WHERE round_id = ? ORDER BY order_index, id", (round_id,)
+            ).fetchall()
+            return [r["qcode"] for r in rows]
+
     def get_round_questions(self, round_id: int) -> List[Dict[str, Any]]:
+        # One query on one connection. The database sits on network storage, so a connection per question was slow.
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT rq.qcode
+                SELECT q.*
                 FROM round_questions rq
+                JOIN questions q ON q.qcode = rq.qcode
                 WHERE rq.round_id = ?
                 ORDER BY rq.order_index, rq.id
                 """,
                 (round_id,),
             ).fetchall()
-            qcodes = [r["qcode"] for r in rows]
-            questions = []
-            for qcode in qcodes:
-                q = self.get_question(qcode)
-                if q:
-                    questions.append(q)
-            return questions
+            return [self._row_to_question(r) for r in rows]
 
     @staticmethod
     def _payload_filled(value: Any) -> bool:
