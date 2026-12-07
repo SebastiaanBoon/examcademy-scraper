@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from db import ExamDB
 from exam_parser import evaluate_answer
@@ -812,6 +813,12 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
     want_qp = {"ronde": str(round_id), "q": str(idx + 1)}
     if dict(st.query_params) != want_qp:
         st.query_params.from_dict(want_qp)
+    # Streamlit does not rerun on the browser's back button, so reload the page to apply the URL it went back to.
+    components.html(
+        "<script>const w=window.parent;if(!w.__examPop){w.__examPop=true;"
+        "w.addEventListener('popstate',()=>w.location.reload());}</script>",
+        height=0,
+    )
 
     # Header
     head_l, head_r = st.columns([3, 2], vertical_alignment="center")
