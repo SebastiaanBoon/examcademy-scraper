@@ -143,7 +143,7 @@ def run() -> None:
     topics = sorted({q.get("topic") for q in questions if q.get("topic")})
 
     print(f"\n{'='*60}")
-    print(f"Silver complete: {len(questions)} questions -> {out_path}")
+    print(f"Silver complete: {len(questions)} questions → {out_path}")
     print(f"  With correct_answer : {with_answers}/{len(questions)}")
     print(f"  With explanation    : {with_explanations}/{len(questions)}")
     if topics:

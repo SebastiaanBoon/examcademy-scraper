@@ -1,4 +1,5 @@
 import json
+import random
 import re
 import sqlite3
 from datetime import datetime
@@ -54,6 +55,8 @@ class ExamDB:
                     source_url TEXT,
                     images_question_json TEXT,
                     images_answer_json TEXT,
+                    case_study TEXT,
+                    case_missing INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -119,6 +122,10 @@ class ExamDB:
             self._ensure_column(conn, "questions", "question_html TEXT")
             self._ensure_column(conn, "questions", "images_question_json TEXT")
             self._ensure_column(conn, "questions", "images_answer_json TEXT")
+            self._ensure_column(conn, "questions", "case_study TEXT")
+            self._ensure_column(conn, "questions", "case_missing INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "rounds", "round_type TEXT")
+            self._ensure_column(conn, "sessions", "shuffle_options INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column_def: str) -> None:
@@ -154,8 +161,8 @@ class ExamDB:
                         qcode, question_number, topic, qtype, question_text, question_markdown, question_html, options_json, dropdowns_json,
                         available_values_json, statements_json, select_count,
                         correct_answer_json, explanation, source_page, source_url,
-                        images_question_json, images_answer_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        images_question_json, images_answer_json, case_study, case_missing, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(qcode) DO UPDATE SET
                         question_number = excluded.question_number,
                         topic = excluded.topic,
@@ -174,6 +181,8 @@ class ExamDB:
                         source_url = excluded.source_url,
                         images_question_json = excluded.images_question_json,
                         images_answer_json = excluded.images_answer_json,
+                        case_study = excluded.case_study,
+                        case_missing = excluded.case_missing,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -195,6 +204,8 @@ class ExamDB:
                         q.get("source_url", ""),
                         json.dumps(q.get("images_question", []), ensure_ascii=True),
                         json.dumps(q.get("images_answer", []), ensure_ascii=True),
+                        q.get("case_study", ""),
+                        int(q.get("case_missing", 0) or 0),
                         now,
                         now,
                     ),
@@ -221,8 +232,8 @@ class ExamDB:
                         qcode, question_number, topic, qtype, question_text, question_markdown, question_html, options_json, dropdowns_json,
                         available_values_json, statements_json, select_count,
                         correct_answer_json, explanation, source_page, source_url,
-                        images_question_json, images_answer_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        images_question_json, images_answer_json, case_study, case_missing, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         q["qcode"],
@@ -243,6 +254,8 @@ class ExamDB:
                         q.get("source_url", ""),
                         json.dumps(q.get("images_question", []), ensure_ascii=True),
                         json.dumps(q.get("images_answer", []), ensure_ascii=True),
+                        q.get("case_study", ""),
+                        int(q.get("case_missing", 0) or 0),
                         now,
                         now,
                     ),
@@ -289,19 +302,21 @@ class ExamDB:
             "source_url": row["source_url"] or "",
             "images_question": json.loads(row["images_question_json"] or "[]"),
             "images_answer": json.loads(row["images_answer_json"] or "[]"),
+            "case_study": row["case_study"] or "",
+            "case_missing": bool(row["case_missing"]),
         }
 
-    def create_session(self, name: str, source_docx: str) -> int:
+    def create_session(self, name: str, source_docx: str, shuffle_options: bool = False) -> int:
         now = utc_now()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO sessions (
                     name, source_docx, check_mode, retry_mode, status,
-                    current_round, created_at, updated_at
-                ) VALUES (?, ?, 'flexible', 'manual', 'in_progress', 1, ?, ?)
+                    current_round, created_at, updated_at, shuffle_options
+                ) VALUES (?, ?, 'flexible', 'manual', 'in_progress', 1, ?, ?, ?)
                 """,
-                (name, source_docx, now, now),
+                (name, source_docx, now, now, 1 if shuffle_options else 0),
             )
             return int(cur.lastrowid)
 
@@ -337,16 +352,25 @@ class ExamDB:
                 (now, now, session_id),
             )
 
-    def create_round(self, session_id: int, round_number: int, qcodes: List[str]) -> int:
+    def create_round(
+        self,
+        session_id: int,
+        round_number: int,
+        qcodes: List[str],
+        round_type: Optional[str] = None,
+    ) -> int:
+        """Create a round. round_type is one of 'all', 'wrong-only', 'retry'."""
         now = utc_now()
-        ordered_qcodes = self._sort_qcodes_numeric(qcodes)
+        # Random order per round, stored in order_index so reruns keep it stable
+        ordered_qcodes = list(dict.fromkeys(qcodes))
+        random.shuffle(ordered_qcodes)
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO rounds (session_id, round_number, status, created_at)
-                VALUES (?, ?, 'in_progress', ?)
+                INSERT INTO rounds (session_id, round_number, status, created_at, round_type)
+                VALUES (?, ?, 'in_progress', ?, ?)
                 """,
-                (session_id, round_number, now),
+                (session_id, round_number, now, round_type),
             )
             round_id = int(cur.lastrowid)
 
@@ -402,7 +426,7 @@ class ExamDB:
                 SELECT rq.qcode
                 FROM round_questions rq
                 WHERE rq.round_id = ?
-                ORDER BY CAST(SUBSTR(rq.qcode, 2) AS INTEGER), rq.qcode
+                ORDER BY rq.order_index, rq.id
                 """,
                 (round_id,),
             ).fetchall()
@@ -413,6 +437,106 @@ class ExamDB:
                 if q:
                     questions.append(q)
             return questions
+
+    @staticmethod
+    def _payload_filled(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(ExamDB._payload_filled(v) for v in value.values())
+        if isinstance(value, list):
+            return any(ExamDB._payload_filled(v) for v in value)
+        return bool(value)
+
+    def get_round_wrong_qcodes(self, round_id: int) -> List[str]:
+        """Checked but wrong qcodes of one round, in round order. A submitted round also counts unanswered ones."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT rq.qcode
+                FROM round_questions rq
+                JOIN rounds r ON r.id = rq.round_id
+                LEFT JOIN answers a ON a.round_id = rq.round_id AND a.qcode = rq.qcode
+                WHERE rq.round_id = ?
+                  AND COALESCE(a.is_correct, 0) != 1
+                  AND (COALESCE(a.is_checked, 0) = 1 OR r.status = 'completed')
+                ORDER BY rq.order_index, rq.id
+                """,
+                (round_id,),
+            ).fetchall()
+            return [r["qcode"] for r in rows]
+
+    def get_last_wrong_qcodes(self) -> Optional[List[str]]:
+        """Wrong qcodes of the most recent completed round, None when there is none."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM rounds WHERE status = 'completed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return self.get_round_wrong_qcodes(int(row["id"]))
+
+    def get_round_summaries(self, completed_only: bool = False, with_wrong_only: bool = False) -> List[Dict[str, Any]]:
+        """One row per round with score, answered count and round type, newest first."""
+        with self._connect() as conn:
+            total_questions = conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"]
+            rows = conn.execute(
+                """
+                SELECT r.id AS round_id, r.session_id, r.round_number, r.status,
+                       r.created_at, r.completed_at, r.round_type,
+                       s.name AS session_name,
+                       (SELECT COUNT(*) FROM round_questions rq WHERE rq.round_id = r.id) AS total,
+                       (SELECT COUNT(*) FROM answers a
+                         WHERE a.round_id = r.id AND a.is_correct = 1) AS correct,
+                       (SELECT COUNT(*) FROM answers a
+                         WHERE a.round_id = r.id AND a.is_checked = 1 AND a.is_correct = 0) AS wrong
+                FROM rounds r
+                JOIN sessions s ON s.id = r.session_id
+                ORDER BY r.id DESC
+                """
+            ).fetchall()
+            answer_rows = conn.execute("SELECT round_id, answer_json FROM answers").fetchall()
+        answered_by_round: Dict[int, int] = {}
+        for ar in answer_rows:
+            try:
+                payload = json.loads(ar["answer_json"] or "{}")
+            except ValueError:
+                payload = {}
+            if self._payload_filled(payload):
+                answered_by_round[ar["round_id"]] = answered_by_round.get(ar["round_id"], 0) + 1
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            d["answered"] = answered_by_round.get(d["round_id"], 0)
+            if completed_only and d["status"] != "completed":
+                continue
+            if with_wrong_only and not self.get_round_wrong_qcodes(int(d["round_id"])):
+                continue
+            if not d.get("round_type"):
+                # Older rounds have no stored type: infer it from the question count
+                if d["total"] == total_questions:
+                    d["round_type"] = "all"
+                else:
+                    d["round_type"] = "retry"
+            d["pct"] = round(100.0 * d["correct"] / d["total"]) if d["total"] else 0
+            out.append(d)
+        return out
+
+    def get_session_summaries(self) -> List[Dict[str, Any]]:
+        """One row per session with its rounds and the score of its latest round."""
+        rounds = self.get_round_summaries()
+        out: List[Dict[str, Any]] = []
+        for s in self.list_sessions():
+            srounds = [r for r in rounds if r["session_id"] == s["id"]]
+            latest = max(srounds, key=lambda r: r["round_number"]) if srounds else None
+            best = max((r["pct"] for r in srounds), default=0)
+            out.append(
+                {
+                    **s,
+                    "rounds": sorted(srounds, key=lambda r: r["round_number"]),
+                    "latest": latest,
+                    "best_pct": best,
+                }
+            )
+        return out
 
     def upsert_answer(
         self,

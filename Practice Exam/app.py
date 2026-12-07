@@ -1,6 +1,10 @@
+import html
+import json
+import os
+import random
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 
@@ -11,11 +15,17 @@ from exam_sources import load_exam_questions
 
 APP_TITLE = "Practice Exam Trainer"
 APP_ROOT = Path(__file__).resolve().parent
-DEFAULT_DATA_ROOT = APP_ROOT.parent
+
+# Paths can be set through environment variables, so the app runs the same locally and in a container
+# (mount a persistent volume and point EXAM_DB_PATH at it).
+DEFAULT_DATA_ROOT = Path(os.environ.get("EXAM_DATA_ROOT") or APP_ROOT.parent).resolve()
+DB_PATH = Path(os.environ.get("EXAM_DB_PATH") or APP_ROOT / "exam_app.db")
 
 
 def _read_config_exam_slug() -> str:
-    import json
+    env_slug = os.environ.get("EXAM_SLUG")
+    if env_slug:
+        return env_slug.strip().lower()
     config_path = DEFAULT_DATA_ROOT / "config.json"
     if config_path.exists():
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
@@ -27,21 +37,45 @@ def _read_config_exam_slug() -> str:
 DEFAULT_EXAM_SLUG = _read_config_exam_slug()
 
 
-def _safe_index(options: List[str], value: str) -> int:
+def _safe_index(options: List[str], value: str) -> Optional[int]:
     try:
         return options.index(value)
     except ValueError:
-        return 0
+        return None
 
 
-def load_questions_if_needed(
-    db: ExamDB,
-    data_root: str,
-    exam_slug: str,
-) -> Tuple[bool, str]:
+def resolve_image(path_value: str) -> Optional[str]:
+    """Image paths in the database were stored on Windows. Make them work on any OS and from any folder."""
+    if not path_value:
+        return None
+    p = Path(str(path_value).replace("\\", "/"))
+    if p.exists():
+        return str(p)
+    for candidate in (
+        DEFAULT_DATA_ROOT / "brons" / "images" / p.name,
+        DEFAULT_DATA_ROOT / "bronze" / "images" / p.name,
+        DEFAULT_DATA_ROOT / p,
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def show_image(path_value: str, **kwargs: Any) -> None:
+    resolved = resolve_image(path_value)
+    if resolved:
+        st.image(resolved, **kwargs)
+    else:
+        st.caption(f"Image not found: {Path(str(path_value).replace(chr(92), '/')).name}")
+
+
+def load_questions_if_needed(db: ExamDB, data_root: str, exam_slug: str) -> Tuple[bool, str]:
     silver_path = Path(data_root).resolve() / "silver" / f"{exam_slug}_questions.json"
     if not silver_path.exists():
-        return False, f"No exam JSON questions found for slug '{exam_slug}' under {data_root}."
+        # In a container without the silver file the question bank in the database is enough.
+        if db.has_questions():
+            return True, "Questions loaded from database."
+        return False, f"No questions found for slug '{exam_slug}' under {data_root}."
 
     silver_mtime = str(silver_path.stat().st_mtime)
     if db.has_questions() and db.get_meta("silver_mtime") == silver_mtime:
@@ -49,7 +83,7 @@ def load_questions_if_needed(
 
     loaded = load_exam_questions(data_root, exam_slug)
     if not loaded:
-        return False, f"No exam JSON questions found for slug '{exam_slug}' under {data_root}."
+        return False, f"No questions found for slug '{exam_slug}' under {data_root}."
 
     stored_slug = db.get_meta("exam_slug") or ""
     if db.has_questions() and stored_slug and stored_slug != exam_slug:
@@ -60,175 +94,358 @@ def load_questions_if_needed(
         msg = f"Refreshed question bank with {len(loaded)} questions."
     else:
         db.upsert_questions(loaded)
-        msg = f"Loaded {len(loaded)} questions from silver/bronze for {exam_slug}."
+        msg = f"Loaded {len(loaded)} questions for {exam_slug}."
 
     db.set_meta("silver_mtime", silver_mtime)
     db.set_meta("exam_slug", exam_slug)
     return True, msg
 
 
-def get_status_icon(answer_row: Dict[str, Any]) -> str:
+def answer_state(answer_row: Dict[str, Any]) -> str:
     if not answer_row:
-        return "○"
+        return "open"
     payload = answer_row.get("answer") or {}
-    has_value = any(bool(v) for v in payload.values())
-    if not has_value:
-        return "○"
+    if not any(_filled(v) for v in payload.values()):
+        return "open"
     if answer_row.get("is_checked"):
-        return "✅" if answer_row.get("is_correct") else "❌"
-    return "◐"
+        return "correct" if answer_row.get("is_correct") else "wrong"
+    return "answered"
 
 
-def render_question_display(question: Dict[str, Any]) -> None:
-    """Display question text with preserved bronze formatting when available."""
-    question_number = question.get("question_number") or question.get("qcode", "")
+def _filled(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(bool(v) for v in value.values())
+    return bool(value)
+
+
+STATE_ICON = {"open": "○", "answered": "●", "correct": "✓", "wrong": "✕"}
+
+
+# ---------------------------------------------------------------- styling
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+:root {
+  --accent: #4f46e5; --accent-soft: rgba(79,70,229,.10);
+  --ok: #059669; --ok-soft: rgba(5,150,105,.12);
+  --bad: #dc2626; --bad-soft: rgba(220,38,38,.10);
+  --warn: #d97706; --line: rgba(128,128,128,.22); --muted: rgba(128,128,128,.95);
+}
+html, body, [class*="css"], .stMarkdown, button, input, select, textarea {font-family: 'Inter', system-ui, sans-serif;}
+[data-testid="stToolbar"], [data-testid="stDecoration"], #MainMenu, footer {display: none !important;}
+header[data-testid="stHeader"] {background: transparent; height: 0;}
+.block-container {max-width: 880px; padding-top: 1.4rem; padding-bottom: 7rem;}
+h1, h2, h3 {letter-spacing: -0.01em;}
+
+/* top bar */
+.topbar {display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin-bottom:.4rem;}
+.brand {display:flex; align-items:center; gap:.6rem; font-weight:700; font-size:1.15rem;}
+.brand .logo {width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg,#6366f1,#8b5cf6);
+  color:#fff; display:flex; align-items:center; justify-content:center; font-size:1rem;}
+.exam-badge {font-size:.75rem; font-weight:600; padding:.2rem .6rem; border-radius:999px;
+  background:var(--accent-soft); color:var(--accent);}
+
+/* cards */
+.card {border:1px solid var(--line); border-radius:14px; padding:1rem 1.1rem; margin-bottom:.7rem;}
+.card .title {font-weight:600; font-size:1rem;}
+.card .meta {color:var(--muted); font-size:.83rem; margin-top:.15rem;}
+.hero {border:1px solid rgba(99,102,241,.35); background:linear-gradient(135deg,rgba(99,102,241,.10),rgba(139,92,246,.06));}
+.bar {height:8px; border-radius:99px; background:rgba(128,128,128,.18); overflow:hidden; display:flex; margin-top:.6rem;}
+.bar span {display:block; height:100%;}
+.bar .c {background:var(--ok);} .bar .w {background:var(--bad);} .bar .a {background:#818cf8;}
+.legend {display:flex; flex-wrap:wrap; gap:.4rem; margin-top:.55rem;}
+.chip {font-size:.74rem; font-weight:600; padding:.15rem .55rem; border-radius:999px; border:1px solid var(--line);}
+.chip.c {background:var(--ok-soft); color:var(--ok); border-color:transparent;}
+.chip.w {background:var(--bad-soft); color:var(--bad); border-color:transparent;}
+.chip.a {background:var(--accent-soft); color:var(--accent); border-color:transparent;}
+.pill {display:inline-block; padding:.05rem .55rem; border-radius:999px; font-size:.72rem; font-weight:600;
+  border:1px solid var(--line); margin-left:.35rem; vertical-align:middle;}
+.pill.done {background:var(--ok-soft); color:var(--ok); border-color:transparent;}
+
+/* question */
+.qhead {display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:.2rem 0 .6rem;}
+.qnum {font-weight:700; font-size:1.05rem;}
+.qtopic {font-size:.78rem; color:var(--muted);}
+.qstate {font-size:.72rem; font-weight:600; padding:.12rem .5rem; border-radius:999px;}
+.qstate.open {border:1px solid var(--line);} .qstate.answered {background:var(--accent-soft); color:var(--accent);}
+.qstate.correct {background:var(--ok-soft); color:var(--ok);} .qstate.wrong {background:var(--bad-soft); color:var(--bad);}
+.st-key-qcard {border:1px solid var(--line); border-radius:16px; padding:1.1rem 1.2rem;}
+.st-key-qcard p, .st-key-qcard li {font-size:1rem; line-height:1.6;}
+
+/* answer options as tappable cards */
+.st-key-answers div[role="radiogroup"] {gap:.5rem; width:100%;}
+.st-key-answers div[role="radiogroup"] > label {
+  border:1px solid var(--line); border-radius:12px; padding:.7rem .9rem; width:100%; margin:0;
+  transition:border-color .12s, background .12s;}
+.st-key-answers div[role="radiogroup"] > label:hover {border-color:var(--accent); background:var(--accent-soft);}
+.st-key-answers div[role="radiogroup"] > label:has(input:checked) {border-color:var(--accent); background:var(--accent-soft);}
+.st-key-answers div[role="radiogroup"][aria-orientation="horizontal"] > label {width:auto; padding:.45rem .9rem;}
+.st-key-answers [data-testid="stCheckbox"] label {
+  border:1px solid var(--line); border-radius:12px; padding:.7rem .9rem; width:100%;}
+.st-key-answers [data-testid="stCheckbox"] label:has(input:checked) {border-color:var(--accent); background:var(--accent-soft);}
+.st-key-answers [data-testid="stCheckbox"] label:hover {border-color:var(--accent);}
+
+/* result */
+.result {border-radius:14px; padding:.85rem 1rem; font-weight:600; margin:.6rem 0;}
+.result.ok {background:var(--ok-soft); color:var(--ok);} .result.bad {background:var(--bad-soft); color:var(--bad);}
+
+/* sticky action bar */
+.st-key-actionbar {position:fixed; bottom:0; left:0; right:0; z-index:999; padding:.7rem 1rem calc(.7rem + env(safe-area-inset-bottom));
+  background:var(--bar-bg, rgba(255,255,255,.92)); backdrop-filter:blur(10px); border-top:1px solid var(--line);}
+.st-key-actionbar > div {max-width:880px; margin:0 auto;}
+@media (prefers-color-scheme: dark) {.st-key-actionbar {--bar-bg: rgba(14,17,23,.92);}}
+.stButton > button, .stPopover button {border-radius:10px; font-weight:600; min-height:2.6rem;}
+
+/* navigator grid */
+.st-key-navgrid [data-testid="stHorizontalBlock"] {gap:.3rem;}
+.st-key-navgrid .stButton > button {min-height:2.1rem; padding:0 .2rem; font-size:.8rem;}
+
+button[kind="primary"], [data-testid="stBaseButton-primary"] {background:var(--accent) !important; border-color:var(--accent) !important; color:#fff !important;}
+button[kind="primary"]:hover {filter:brightness(1.08);}
+button[kind="primary"]:disabled {opacity:.4;}
+[data-testid="stBaseButton-segmented_controlActive"] {background:var(--accent-soft) !important; color:var(--accent) !important; border-color:var(--accent) !important;}
+[data-testid="stBaseButton-tertiary"] {padding-left:0;}
+.st-key-answers [role="radiogroup"] label > div:first-child {background-color: transparent;}
+.st-key-answers [role="radiogroup"] label:has(input:checked) > div:first-child {background-color: var(--accent) !important; border-color: var(--accent) !important;}
+div[data-testid="stMetric"] {border:1px solid var(--line); border-radius:14px; padding:.7rem 1rem;}
+
+@media (max-width: 640px) {
+  .block-container {padding-left:.8rem; padding-right:.8rem; padding-top:.8rem;}
+  .st-key-qcard {padding:.85rem .9rem;}
+  .st-key-actionbar [data-testid="stHorizontalBlock"] {flex-wrap:nowrap !important; gap:.4rem;}
+  .st-key-actionbar [data-testid="stColumn"] {min-width:0 !important; width:auto !important; flex:1 1 0 !important;}
+  .st-key-actionbar {padding-left:.6rem; padding-right:.6rem;}
+  .st-key-actionbar button {padding:0 .3rem !important; gap:.15rem; font-size:.85rem;}
+  .st-key-actionbar button p, .st-key-actionbar button div {white-space:nowrap !important;}
+  .st-key-actionbar [data-testid="stPopover"] button svg {display:none;}
+  .st-key-navgrid [data-testid="stHorizontalBlock"] {flex-wrap:wrap !important;}
+  .st-key-navgrid [data-testid="stColumn"] {min-width:calc(16% - .3rem) !important; flex:1 1 calc(16% - .3rem) !important;}
+}
+</style>
+"""
+
+ROUND_TYPE_LABELS = {"all": "All questions", "wrong-only": "Wrong only", "retry": "Retry"}
+
+
+def progress_bar_html(stats: Dict[str, int], total: int) -> str:
+    if not total:
+        return ""
+    c = 100 * stats.get("correct", 0) / total
+    w = 100 * stats.get("wrong", 0) / total
+    answered_unchecked = max(stats.get("filled", 0) - stats.get("correct", 0) - stats.get("wrong", 0), 0)
+    a = 100 * answered_unchecked / total
+    return (
+        f"<div class='bar'><span class='c' style='width:{c:.2f}%'></span>"
+        f"<span class='w' style='width:{w:.2f}%'></span><span class='a' style='width:{a:.2f}%'></span></div>"
+    )
+
+
+def chips_html(stats: Dict[str, int], total: int) -> str:
+    return (
+        "<div class='legend'>"
+        f"<span class='chip'>{stats.get('filled', 0)}/{total} answered</span>"
+        f"<span class='chip c'>✓ {stats.get('correct', 0)}</span>"
+        f"<span class='chip w'>✕ {stats.get('wrong', 0)}</span>"
+        f"<span class='chip'>{stats.get('open', 0)} open</span>"
+        "</div>"
+    )
+
+
+def session_progress(db: ExamDB, session: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, int], int]:
+    round_row = db.get_round(int(session["id"]), int(session["current_round"]))
+    if not round_row:
+        return None, {"open": 0, "filled": 0, "checked": 0, "correct": 0, "wrong": 0}, 0
+    qcodes = [q["qcode"] for q in db.get_round_questions(int(round_row["id"]))]
+    return round_row, db.get_round_stats(int(round_row["id"]), qcodes), len(qcodes)
+
+
+def open_session(session_id: int) -> None:
+    st.session_state["active_session_id"] = session_id
+    # Applied in main() before the page switcher is drawn (a widget key cannot change after it is drawn).
+    st.session_state["_goto_page"] = "Practice"
+
+
+def _normalized(payload: Dict[str, Any]) -> str:
+    """Compare answers regardless of the order in which options were ticked."""
+    def norm(v: Any) -> Any:
+        if isinstance(v, list):
+            return sorted(str(x) for x in v)
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        return v
+    return json.dumps(norm(payload or {}), sort_keys=True)
+
+
+def close_session() -> None:
+    st.session_state["active_session_id"] = None
+
+
+# ---------------------------------------------------------------- question rendering
+
+def render_question_display(question: Dict[str, Any], idx: int, n: int, state: str) -> None:
     topic = question.get("topic", "")
-    st.markdown(f"### {question_number} — {topic}")
+    label = {"open": "Open", "answered": "Answered", "correct": "Correct", "wrong": "Wrong"}[state]
+    st.markdown(
+        f"<div class='qhead'><span class='qnum'>Question {idx + 1}<span style='opacity:.5;font-weight:500'> / {n}</span></span>"
+        f"<span class='qstate {state}'>{label}</span>"
+        f"<span class='qtopic'>{html.escape(str(question.get('question_number') or question.get('qcode', '')))}"
+        f"{' · ' + html.escape(topic) if topic else ''}</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    if question.get("case_study"):
+        with st.expander("Case study", icon=":material/description:", expanded=False):
+            st.markdown(question["case_study"], unsafe_allow_html=True)
+    elif question.get("case_missing"):
+        st.caption("Case study not available in the source")
 
     if question.get("question_html"):
-        # Strip embedded <img> tags, Hide Answer buttons, and answer sections from scraped HTML
-        clean_html = re.sub(r'<img[^>]*>', '', question["question_html"])
-        clean_html = re.sub(r'<button[^>]*>\s*Hide Answer\s*</button>', '', clean_html, flags=re.IGNORECASE)
-        clean_html = re.sub(r'<[^>]+>\s*Answer:\s*</[^>]+>', '', clean_html, flags=re.IGNORECASE)
-        clean_html = re.sub(r'\bAnswer:\s*', '', clean_html, flags=re.IGNORECASE)
+        clean_html = re.sub(r"<img[^>]*>", "", question["question_html"])
+        clean_html = re.sub(r"<button[^>]*>\s*Hide Answer\s*</button>", "", clean_html, flags=re.IGNORECASE)
+        clean_html = re.sub(r"<[^>]+>\s*Answer:\s*</[^>]+>", "", clean_html, flags=re.IGNORECASE)
+        clean_html = re.sub(r"\bAnswer:\s*", "", clean_html, flags=re.IGNORECASE)
         st.markdown(clean_html, unsafe_allow_html=True)
     elif question.get("question_markdown"):
-        clean_md = re.sub(r'\bHide Answer\b', '', question["question_markdown"], flags=re.IGNORECASE)
-        clean_md = re.sub(r'\bAnswer:\s*', '', clean_md, flags=re.IGNORECASE)
+        clean_md = re.sub(r"\bHide Answer\b", "", question["question_markdown"], flags=re.IGNORECASE)
+        clean_md = re.sub(r"\bAnswer:\s*", "", clean_md, flags=re.IGNORECASE)
         st.markdown(clean_md)
     else:
-        qtext = question.get("question_text", "")
-        for line in qtext.split("\n"):
+        for line in question.get("question_text", "").split("\n"):
             if line.strip():
                 st.markdown(line)
 
     question_images = question.get("images_question") or []
-    for img_path in question_images:
-        st.image(img_path, width=600)
+    options = question.get("options") or []
+    n_image_opts = sum(1 for o in options if str(o.get("text", "")).strip().startswith("!["))
+    body_images = question_images[: len(question_images) - n_image_opts] if n_image_opts else question_images
+    for img_path in body_images:
+        show_image(img_path, width="stretch")
 
 
-def render_answer_editor(question: Dict[str, Any], existing_answer: Dict[str, Any], key_prefix: str) -> Dict[str, Any]:
+def render_answer_editor(
+    question: Dict[str, Any], existing_answer: Dict[str, Any], key_prefix: str, shuffle_seed: Optional[str] = None
+) -> Dict[str, Any]:
     payload = existing_answer.get("answer", {}) if existing_answer else {}
 
-    options = question.get("options", [])
-    dropdown_groups = question.get("dropdown_groups", {})
+    options = list(question.get("options", []))
+    dropdown_groups = dict(question.get("dropdown_groups", {}))
     statements = question.get("statements", [])
-    available_values = question.get("available_values", [])
+    available_values = list(question.get("available_values", []))
     qtype = question.get("qtype", "UNKNOWN")
+
+    # Shuffle the answer choices with a fixed seed per round and question, so the order stays put on rerun.
+    # Keys (A, B, C) stay with their text, so checking and explanations keep working.
+    rng = random.Random(shuffle_seed) if shuffle_seed else None
+    option_images: Dict[str, str] = {}
+    if rng:
+        q_images = question.get("images_question") or []
+        if options and all(str(o.get("text", "")).strip().startswith("![") for o in options):
+            option_images = dict(zip([o["key"] for o in options], q_images[len(q_images) - len(options):]))
+        rng.shuffle(options)
+        dropdown_groups = {label: rng.sample(list(choices), len(choices)) for label, choices in dropdown_groups.items()}
+        rng.shuffle(available_values)
 
     out: Dict[str, Any] = {}
 
-    # === HOTSPOT / DROPDOWN questions ===
     if dropdown_groups:
-        st.markdown("**Select an option for each dropdown:**")
+        st.caption("Select an option for each dropdown")
         item_answers = payload.get("item_answers", {})
         for idx, (label, choices) in enumerate(dropdown_groups.items(), start=1):
-            # Clean label (e.g., "Dropdown 1 — JOIN type..." → "Dropdown 1: JOIN type...")
             clean_label = label.replace(" — ", ": ")
-            available = [""] + choices
-            default_val = item_answers.get(label, "")
             chosen = st.selectbox(
                 clean_label,
-                options=available,
-                index=_safe_index(available, default_val),
-                key=f"{key_prefix}_dd_{idx}",
+                options=list(choices),
+                index=_safe_index(list(choices), item_answers.get(label, "")),
+                placeholder="Choose...",
+                key=f"{key_prefix}_dd2_{idx}",
             )
-            out.setdefault("item_answers", {})[label] = chosen
+            out.setdefault("item_answers", {})[label] = chosen or ""
 
-    # === DRAGDROP / FILL-BLANKS (requires available_values) ===
     elif available_values and question.get("correct_answer", {}).get("mode") == "items":
         item_answers = payload.get("item_answers", {})
-        st.markdown("**Select values to fill each position:**")
+        st.caption("Select a value for each position")
         blanks = question.get("correct_answer", {}).get("items", [])
         for idx, item in enumerate(blanks, start=1):
             label = item.get("label") or f"Item {idx}"
-            opts = [""] + available_values
-            default_val = item_answers.get(label, "")
             chosen = st.selectbox(
                 f"**{label}**",
-                options=opts,
-                index=_safe_index(opts, default_val),
-                key=f"{key_prefix}_blank_{idx}",
-                help=f"Available options: {', '.join(available_values[:3])}..." if len(available_values) > 3 else f"Available: {', '.join(available_values)}",
+                options=available_values,
+                index=_safe_index(available_values, item_answers.get(label, "")),
+                placeholder="Choose...",
+                key=f"{key_prefix}_blank2_{idx}",
             )
-            out.setdefault("item_answers", {})[label] = chosen
+            out.setdefault("item_answers", {})[label] = chosen or ""
 
-    # === YESNO statements (independent of available_values) ===
     elif statements:
         item_answers = payload.get("item_answers", {})
-        st.markdown("**Answer each statement (Yes/No):**")
+        st.caption("Answer each statement")
         for idx, statement in enumerate(statements, start=1):
-            # Strip "YES / NO" suffix from statement to match correct_answer labels
             label = statement.replace(" YES / NO", "").strip()
-            display_text = statement  # Show full text in UI
-            default_val = item_answers.get(label, "")
             chosen = st.radio(
-                display_text,
-                options=["", "Yes", "No"],
-                index=_safe_index(["", "Yes", "No"], default_val),
+                label,
+                options=["Yes", "No"],
+                index=_safe_index(["Yes", "No"], item_answers.get(label, "")),
                 horizontal=True,
-                key=f"{key_prefix}_yn_{idx}",
+                key=f"{key_prefix}_yn2_{idx}",
             )
-            out.setdefault("item_answers", {})[label] = chosen
+            out.setdefault("item_answers", {})[label] = chosen or ""
 
-    # === MULTI-SELECT (multiple choice answers) ===
     elif qtype == "MULTI" or question.get("select_count", 1) > 1:
         if options:
-            st.markdown("**Select one or more options:**")
-            option_labels = [f"{o['key']}. {o['text']}" for o in options]
+            count = question.get("select_count", 1)
+            st.caption(f"Select {count} options" if count and count > 1 else "Select one or more options")
+            default_selected = set(payload.get("selected_options", []))
+            selected: List[str] = []
+            for o in options:
+                if st.checkbox(f"**{o['key']}.** {o['text']}", value=o["key"] in default_selected, key=f"{key_prefix}_mc_{o['key']}"):
+                    selected.append(o["key"])
             key_to_text = {o["key"]: o["text"] for o in options}
-
-            default_selected = payload.get("selected_options", [])
-            selected = st.multiselect(
-                "Options",
-                options=[o["key"] for o in options],
-                default=default_selected,
-                key=f"{key_prefix}_multi",
-            )
             out["selected_options"] = selected
             out["selected_option_texts"] = [key_to_text.get(s, "") for s in selected]
-            
-            # Show selected options
-            if selected:
-                st.info(f"Selected: {' + '.join(selected)}")
 
-    # === SINGLE-SELECT (multiple choice) ===
     elif options:
-        st.markdown("**Select one option:**")
-        choices = [""] + [o["key"] for o in options]
+        st.caption("Select one option")
+        keys = [o["key"] for o in options]
         key_to_text = {o["key"]: o["text"] for o in options}
         default_key = payload.get("selected_option", "")
-        
-        selected = st.radio(
-            "Options",
-            choices,
-            index=_safe_index(choices, default_key),
-            format_func=lambda x: "Choose..." if x == "" else f"{x}. {key_to_text.get(x, '')}",
-            key=f"{key_prefix}_single",
-        )
-        out["selected_option"] = selected
-        out["selected_option_text"] = key_to_text.get(selected, "")
+        image_opts = all(str(o.get("text", "")).strip().startswith("![") for o in options)
 
-    # === FALLBACK TEXT ANSWER ===
+        if image_opts:
+            if option_images:
+                opt_images = [option_images[o["key"]] for o in options]
+            else:
+                q_images = question.get("images_question") or []
+                opt_images = q_images[len(q_images) - len(options):]
+            cols = st.columns(2)
+            for i, (o, img_path) in enumerate(zip(options, opt_images)):
+                with cols[i % 2]:
+                    st.markdown(f"**{o['key']}.**")
+                    show_image(img_path, width="stretch")
+            selected = st.radio(
+                "Your choice", keys, index=_safe_index(keys, default_key), horizontal=True,
+                key=f"{key_prefix}_single2", label_visibility="collapsed",
+            )
+        else:
+            selected = st.radio(
+                "Options", keys, index=_safe_index(keys, default_key),
+                format_func=lambda x: f"{x}.  {key_to_text.get(x, '')}",
+                key=f"{key_prefix}_single2", label_visibility="collapsed",
+            )
+        out["selected_option"] = selected or ""
+        out["selected_option_text"] = key_to_text.get(selected or "", "")
+
     else:
-        st.markdown("**Your answer:**")
-        text_default = payload.get("text_answer", "")
         out["text_answer"] = st.text_area(
-            "Type your answer",
-            value=text_default,
-            key=f"{key_prefix}_txt",
-            placeholder="Type your answer...",
-            height=100,
+            "Your answer", value=payload.get("text_answer", ""), key=f"{key_prefix}_txt",
+            placeholder="Type your answer...", height=100,
         )
 
     return out
 
 
 def submit_and_check_round(
-    db: ExamDB,
-    session: Dict[str, Any],
-    round_row: Dict[str, Any],
-    round_questions: List[Dict[str, Any]],
+    db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any], round_questions: List[Dict[str, Any]]
 ) -> Tuple[int, int, List[str]]:
     round_id = int(round_row["id"])
     answers = db.get_round_answers(round_id)
@@ -245,14 +462,9 @@ def submit_and_check_round(
             correct_count += 1
         else:
             failed_qcodes.append(qcode)
-
         db.upsert_answer(
-            round_id=round_id,
-            qcode=qcode,
-            answer_payload=current.get("answer") or {},
-            is_checked=True,
-            is_correct=is_correct,
-            feedback=result.get("feedback", ""),
+            round_id=round_id, qcode=qcode, answer_payload=current.get("answer") or {},
+            is_checked=True, is_correct=is_correct, feedback=result.get("feedback", ""),
         )
 
     db.complete_round(round_id)
@@ -260,76 +472,363 @@ def submit_and_check_round(
     if failed_qcodes:
         next_round = int(session["current_round"]) + 1
         if session["retry_mode"] == "auto":
-            db.create_round(int(session["id"]), next_round, failed_qcodes)
-            db.update_session_round(int(session["id"]), next_round)
-        else:
-            db.update_session_round(int(session["id"]), next_round)
+            db.create_round(int(session["id"]), next_round, failed_qcodes, round_type="retry")
+        db.update_session_round(int(session["id"]), next_round)
     else:
         db.complete_session(int(session["id"]))
 
     return correct_count, total, failed_qcodes
 
 
+# ---------------------------------------------------------------- pages
+
+def round_label(r: Dict[str, Any]) -> str:
+    return (
+        f"#{r['session_id']} {r['session_name']} · Round {r['round_number']} · "
+        f"{r['created_at'][:10]} · {r['correct']}/{r['total']} ({r['pct']}%)"
+    )
+
+
+def render_round_table(rounds: List[Dict[str, Any]]) -> None:
+    rows = [
+        {
+            "Session": f"#{r['session_id']} {r['session_name']}",
+            "Round": r["round_number"],
+            "Date": r["created_at"][:10],
+            "Type": ROUND_TYPE_LABELS.get(r["round_type"], r["round_type"]),
+            "Status": "Done" if r["status"] == "completed" else "In progress",
+            "Answered": f"{r['answered']}/{r['total']}",
+            "Score": f"{r['correct']}/{r['total']}",
+            "Percent": r["pct"],
+        }
+        for r in rounds
+    ]
+    st.dataframe(
+        rows, width="stretch", hide_index=True,
+        column_config={"Percent": st.column_config.ProgressColumn("Percent", min_value=0, max_value=100, format="%d%%")},
+    )
+
+
+def render_dashboard(db: ExamDB) -> None:
+    rounds = db.get_round_summaries()
+    sessions = db.get_session_summaries()
+    if not rounds:
+        st.info("No rounds yet. Go to Practice to start your first session.")
+        return
+
+    done = [r for r in rounds if r["status"] == "completed"]
+    avg = round(sum(r["pct"] for r in done) / len(done)) if done else 0
+    best = max((r["pct"] for r in done), default=0)
+
+    m = st.columns(4)
+    m[0].metric("Sessions", len(sessions))
+    m[1].metric("Rounds done", f"{len(done)} / {len(rounds)}")
+    m[2].metric("Average", f"{avg}%")
+    m[3].metric("Best", f"{best}%")
+
+    if done:
+        st.markdown("##### Score per completed round")
+        chart = [{"Round": f"#{r['session_id']}.{r['round_number']}", "Score %": r["pct"]} for r in reversed(done)]
+        st.bar_chart(chart, x="Round", y="Score %", height=220)
+
+    st.markdown("##### Sessions")
+    for s in sessions:
+        latest = s["latest"]
+        score = f"{latest['correct']}/{latest['total']} ({latest['pct']}%)" if latest else "no rounds"
+        done_cls = " done" if s["status"] == "completed" else ""
+        state = "Done" if s["status"] == "completed" else "In progress"
+        st.markdown(
+            f"<div class='card'><span class='title'>#{s['id']} {html.escape(s['name'])}</span>"
+            f"<span class='pill{done_cls}'>{state}</span>"
+            f"<div class='meta'>{s['created_at'][:10]} · {len(s['rounds'])} round(s) · latest {score} · best {s['best_pct']}%</div></div>",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("##### All rounds")
+    render_round_table(rounds)
+
+
 def render_history(db: ExamDB) -> None:
-    st.subheader("📊 Session History")
-    sessions = db.list_sessions()
+    sessions = db.get_session_summaries()
     if not sessions:
         st.info("No sessions yet.")
         return
 
     for s in sessions:
-        rounds = db.list_rounds(int(s["id"]))
-        with st.expander(
-            f"Session #{s['id']} — {s['name']} ({s['status']}) | {len(rounds)} round(s)",
-            expanded=False,
-        ):
-            for r in rounds:
-                questions = db.get_round_questions(int(r["id"]))
-                qcodes = [q["qcode"] for q in questions]
-                answers = db.get_round_answers(int(r["id"]))
-                
-                correct_count = sum(
-                    1 for q in questions
-                    if answers.get(q["qcode"], {}).get("is_correct") is True
-                )
-                
-                col_info, col_action = st.columns([3, 1])
-                with col_info:
-                    st.markdown(
-                        f"**Round {r['round_number']}** | {len(qcodes)} Q | "
-                        f"Correct: {correct_count}/{len(qcodes)} | {r['status']} | {r['created_at'][:10]}"
-                    )
-                with col_action:
-                    if r["status"] == "completed":
-                        failed_qcodes = [
-                            q["qcode"] for q in questions
-                            if not (answers.get(q["qcode"], {}).get("is_correct") is True)
-                        ]
-                        if failed_qcodes:
-                            if st.button(
-                                f"🔄 Retry {len(failed_qcodes)}",
-                                key=f"retry_round_{r['id']}",
-                                use_container_width=True,
-                            ):
-                                next_round_no = int(r["round_number"]) + 1
-                                db.create_round(int(s["id"]), next_round_no, failed_qcodes)
-                                db.update_session_round(int(s["id"]), next_round_no)
-                                st.rerun()
+        latest = s["latest"]
+        score = f"{latest['correct']}/{latest['total']} ({latest['pct']}%)" if latest else "-"
+        state = "Done" if s["status"] == "completed" else "In progress"
+        with st.expander(f"#{s['id']} {s['name']} · {state} · {len(s['rounds'])} round(s) · latest {score}"):
+            render_round_table(list(reversed(s["rounds"])))
+            c1, c2 = st.columns(2)
+            if s["status"] != "completed":
+                c1.button("Open session", key=f"hist_open_{s['id']}", on_click=open_session, args=(int(s["id"]),),
+                          width="stretch", type="primary")
+            if latest:
+                failed_qcodes = db.get_round_wrong_qcodes(latest["round_id"])
+                next_round_no = int(latest["round_number"]) + 1
+                already_next = db.get_round(int(s["id"]), next_round_no) is not None
+                if failed_qcodes and not already_next:
+                    if c2.button(f"Retry {len(failed_qcodes)} wrong from round {latest['round_number']}",
+                                 key=f"retry_round_{latest['round_id']}", width="stretch"):
+                        db.create_round(int(s["id"]), next_round_no, failed_qcodes, round_type="wrong-only")
+                        db.update_session_round(int(s["id"]), next_round_no)
+                        open_session(int(s["id"]))
+                        st.rerun()
 
+
+def _go_to_question(idx: int) -> None:
+    st.session_state["question_idx"] = idx
+
+
+def render_new_session_form(db: ExamDB, exam_slug: str, source_ref: str) -> None:
+    name = st.text_input("Name", value=f"{exam_slug.upper()} · {st.session_state.get('_today', '')}".strip(" ·"),
+                         key="new_session_name")
+    start_mode = st.segmented_control("Questions", ["All questions", "Only wrong answers"],
+                                      default="All questions", key="new_session_mode")
+
+    source_round = None
+    if start_mode == "Only wrong answers":
+        done = db.get_round_summaries(with_wrong_only=True)
+        if not done:
+            st.warning("No round with checked wrong answers yet.")
+        else:
+            labels = [round_label(r) for r in done]
+            choice = st.selectbox("From round", labels, index=0, key="wrong_source_round")
+            source_round = done[labels.index(choice)]
+            wrong_n = len(db.get_round_wrong_qcodes(source_round["round_id"]))
+            st.caption(f"{wrong_n} wrong question(s) in this round." if wrong_n else "This round had no wrong answers.")
+
+    shuffle_options = st.toggle("Shuffle answer options", value=True, key="new_session_shuffle")
+
+    if st.button("Start session", type="primary", key="create_session_btn", width="stretch"):
+        if start_mode == "Only wrong answers":
+            start_qcodes = db.get_round_wrong_qcodes(source_round["round_id"]) if source_round else None
+            round_type = "wrong-only"
+        else:
+            start_qcodes = db.get_cached_question_codes()
+            round_type = "all"
+        if start_qcodes is None:
+            st.warning("Pick a source round first.")
+        elif not start_qcodes:
+            st.success("No wrong answers in the chosen round. Nothing to practice.")
+        else:
+            session_id = db.create_session(name=name, source_docx=source_ref, shuffle_options=shuffle_options)
+            db.create_round(session_id=session_id, round_number=1, qcodes=start_qcodes, round_type=round_type)
+            open_session(session_id)
+            st.session_state["question_idx"] = 0
+            st.rerun()
+
+
+def render_session_list(db: ExamDB, exam_slug: str, source_ref: str) -> None:
+    sessions = db.list_sessions()
+    in_progress = [s for s in sessions if s["status"] == "in_progress"]
+
+    with st.popover("New session", icon=":material/add:", width="stretch"):
+        render_new_session_form(db, exam_slug, source_ref)
+
+    if not in_progress:
+        st.info("No sessions in progress. Start a new one above.")
+        return
+
+    st.markdown("##### Continue")
+    for i, s in enumerate(in_progress):
+        round_row, stats, total = session_progress(db, s)
+        rtype = ROUND_TYPE_LABELS.get((round_row or {}).get("round_type") or "", "")
+        hero = " hero" if i == 0 else ""
+        meta = f"Round {int(s['current_round'])}{' · ' + rtype if rtype else ''} · started {s['created_at'][:10]}"
+        body = progress_bar_html(stats, total) + chips_html(stats, total) if total else "<div class='meta'>Round finished, choose how to continue.</div>"
+        with st.container():
+            st.markdown(
+                f"<div class='card{hero}'><div class='title'>#{s['id']} {html.escape(s['name'])}</div>"
+                f"<div class='meta'>{meta}</div>{body}</div>",
+                unsafe_allow_html=True,
+            )
+            st.button(
+                "Continue" if i == 0 else "Open", key=f"open_session_{s['id']}", on_click=open_session,
+                args=(int(s["id"]),), width="stretch", type="primary" if i == 0 else "secondary",
+            )
+
+
+def render_practice(db: ExamDB, exam_slug: str, source_ref: str) -> None:
+    active = st.session_state.get("active_session_id")
+    if not active:
+        render_session_list(db, exam_slug, source_ref)
+        return
+
+    session = db.get_session(int(active))
+    if not session:
+        close_session()
+        st.rerun()
+
+    current_round_no = int(session["current_round"])
+    round_row = db.get_round(int(session["id"]), current_round_no)
+    if not round_row:
+        render_round_completed(db, session, current_round_no)
+        return
+    render_active_round(db, session, round_row)
+
+
+def render_round_completed(db: ExamDB, session: Dict[str, Any], current_round_no: int) -> None:
+    session_id = int(session["id"])
+    st.button("All sessions", icon=":material/arrow_back:", on_click=close_session, type="tertiary")
+    prev_round_no = current_round_no - 1
+    prev_round = db.get_round(session_id, prev_round_no) if prev_round_no > 0 else None
+    if not prev_round:
+        st.info("No round created yet." if prev_round_no <= 0 else "Session complete. Start a new one or view history.")
+        return
+
+    prev_questions = db.get_round_questions(int(prev_round["id"]))
+    failed_qcodes = db.get_round_wrong_qcodes(int(prev_round["id"]))
+    correct_count = len(prev_questions) - len(failed_qcodes)
+    pct = round(100 * correct_count / len(prev_questions)) if prev_questions else 0
+
+    st.markdown(f"### Round {prev_round_no} completed")
+    c = st.columns(3)
+    c[0].metric("Score", f"{correct_count}/{len(prev_questions)}")
+    c[1].metric("Percent", f"{pct}%")
+    c[2].metric("Wrong", len(failed_qcodes))
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if failed_qcodes:
+            if st.button(f"Practice wrong only ({len(failed_qcodes)})", type="primary", width="stretch"):
+                db.create_round(session_id, current_round_no, failed_qcodes, round_type="wrong-only")
+                st.rerun()
+        else:
+            st.success("All correct!")
+    with col2:
+        if st.button("Retry all questions", width="stretch"):
+            db.create_round(session_id, current_round_no, db.get_question_codes(), round_type="all")
+            st.rerun()
+
+
+def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
+    round_id = int(round_row["id"])
+    round_questions = db.get_round_questions(round_id)
+    qcodes = [q["qcode"] for q in round_questions]
+    answers = db.get_round_answers(round_id)
+    n = len(round_questions)
+    if n == 0:
+        st.info("This round has no questions.")
+        return
+
+    if st.session_state.get("_idx_round_id") != round_id:
+        st.session_state["_idx_round_id"] = round_id
+        # Resume at the first open question instead of question 1.
+        first_open = next((i for i, qc in enumerate(qcodes) if answer_state(answers.get(qc, {})) == "open"), 0)
+        st.session_state["question_idx"] = first_open
+
+    idx = min(max(int(st.session_state.get("question_idx", 0)), 0), n - 1)
+    st.session_state["question_idx"] = idx
+    q = round_questions[idx]
+    existing_answer = answers.get(q["qcode"], {})
+
+    # Header
+    head_l, head_r = st.columns([3, 2], vertical_alignment="center")
+    with head_l:
+        st.button("All sessions", icon=":material/arrow_back:", on_click=close_session, type="tertiary")
+    rtype = ROUND_TYPE_LABELS.get(round_row.get("round_type") or "", "")
+    with head_r:
+        st.markdown(
+            f"<div style='text-align:right;font-size:.82rem;opacity:.75'>#{session['id']} {html.escape(session['name'])}"
+            f"<br>Round {round_row['round_number']}{' · ' + rtype if rtype else ''}</div>",
+            unsafe_allow_html=True,
+        )
+
+    stats = db.get_round_stats(round_id, qcodes)
+    st.markdown(progress_bar_html(stats, n) + chips_html(stats, n), unsafe_allow_html=True)
+
+    with st.expander(f"Question overview  ·  {idx + 1} of {n}", icon=":material/grid_view:"):
+        f1, f2 = st.columns([3, 2], vertical_alignment="center")
+        nav_filter = f1.segmented_control("Show", ["All", "Open", "Wrong", "Answered"], default="All",
+                                          key="nav_filter", label_visibility="collapsed")
+        next_open = next((i for i in list(range(idx + 1, n)) + list(range(0, idx))
+                          if answer_state(answers.get(qcodes[i], {})) == "open"), None)
+        if next_open is not None:
+            f2.button("Next open question", on_click=_go_to_question, args=(next_open,), width="stretch")
+        wanted = {"All": None, "Open": {"open"}, "Wrong": {"wrong"}, "Answered": {"answered", "correct", "wrong"}}[nav_filter or "All"]
+        visible = [i for i, qc in enumerate(qcodes) if wanted is None or answer_state(answers.get(qc, {})) in wanted]
+        with st.container(key="navgrid"):
+            per_row = 10
+            for start in range(0, len(visible), per_row):
+                cols = st.columns(per_row)
+                for col, i in zip(cols, visible[start:start + per_row]):
+                    stt = answer_state(answers.get(qcodes[i], {}))
+                    col.button(
+                        f"{STATE_ICON[stt]} {i + 1}", key=f"nav_{round_id}_{qcodes[i]}", width="stretch",
+                        type="primary" if i == idx else "secondary", on_click=_go_to_question, args=(i,),
+                    )
+            if not visible:
+                st.caption("Nothing here.")
+
+    # Question
+    with st.container(key="qcard"):
+        render_question_display(q, idx, n, answer_state(existing_answer))
+
+    st.markdown("<div id='your-answer'></div>", unsafe_allow_html=True)
+    shuffle_seed = f"{round_id}_{q['qcode']}" if session.get("shuffle_options") else None
+    with st.container(key="answers"):
+        answer_payload = render_answer_editor(
+            q, existing_answer, key_prefix=f"r{round_id}_{q['qcode']}", shuffle_seed=shuffle_seed
+        )
+
+    # Autosave: every change is stored right away, so nothing is lost when you move on or close the app.
+    stored_payload = (existing_answer or {}).get("answer") or {}
+    has_value = any(_filled(v) for v in answer_payload.values())
+    if _normalized(answer_payload) != _normalized(stored_payload) and (has_value or existing_answer):
+        db.upsert_answer(round_id=round_id, qcode=q["qcode"], answer_payload=answer_payload,
+                         is_checked=False, is_correct=None, feedback="")
+        existing_answer = db.get_answer(round_id, q["qcode"]) or {}
+
+    # Result after checking
+    if existing_answer and existing_answer.get("is_checked"):
+        if existing_answer.get("is_correct"):
+            st.markdown("<div class='result ok'>✓ Correct</div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='result bad'>✕ Not correct</div>", unsafe_allow_html=True)
+        if existing_answer.get("feedback"):
+            with st.expander("Check details", expanded=not existing_answer.get("is_correct")):
+                st.markdown(existing_answer["feedback"])
+        for img_path in q.get("images_answer") or []:
+            show_image(img_path, width="stretch")
+        if q.get("explanation"):
+            with st.expander("Explanation", icon=":material/lightbulb:", expanded=True):
+                st.markdown(q["explanation"])
+
+    # Sticky action bar
+    with st.container(key="actionbar"):
+        c_prev, c_check, c_next, c_submit = st.columns([1, 1.3, 1, 1])
+        c_prev.button("Prev", icon=":material/chevron_left:", width="stretch",
+                      on_click=_go_to_question, args=((idx - 1) % n,))
+        if c_check.button("Check", icon=":material/check:", width="stretch", type="primary",
+                          disabled=not has_value):
+            result = evaluate_answer(q, answer_payload)
+            db.upsert_answer(round_id=round_id, qcode=q["qcode"], answer_payload=answer_payload, is_checked=True,
+                             is_correct=bool(result["is_correct"]), feedback=result.get("feedback", ""))
+            st.rerun()
+        c_next.button("Next", icon=":material/chevron_right:", width="stretch",
+                      on_click=_go_to_question, args=((idx + 1) % n,))
+        with c_submit.popover("Finish", icon=":material/flag:", width="stretch"):
+            st.markdown(f"**Finish round {round_row['round_number']}?**")
+            st.caption(f"{stats['open']} question(s) still open count as wrong. Wrong answers go to a new round.")
+            if st.button("Finish and score", type="primary", width="stretch", key="submit_round"):
+                submit_and_check_round(db, session, round_row, round_questions)
+                st.rerun()
+
+
+# ---------------------------------------------------------------- main
 
 def main() -> None:
-    st.set_page_config(page_title=APP_TITLE, page_icon="🧠", layout="wide")
-    st.title(APP_TITLE)
-    st.caption("Local-first practice app with persistent exam sessions, retries, and explanations.")
+    st.set_page_config(page_title=APP_TITLE, page_icon="🧠", layout="centered", initial_sidebar_state="collapsed")
+    st.markdown(CSS, unsafe_allow_html=True)
 
-    db = ExamDB("exam_app.db")
+    db = ExamDB(str(DB_PATH))
+    data_root = str(DEFAULT_DATA_ROOT)
+    exam_slug = DEFAULT_EXAM_SLUG
+    silver_path = DEFAULT_DATA_ROOT / "silver" / f"{exam_slug}_questions.json"
+    source_ref = str(silver_path)
 
-    data_root = st.sidebar.text_input("Data root", value=str(DEFAULT_DATA_ROOT))
-    exam_slug = st.sidebar.text_input("Exam slug", value=DEFAULT_EXAM_SLUG)
-    source_ref = str((Path(data_root).resolve() / "silver" / f"{exam_slug}_questions.json").resolve())
-
-    # Only run the expensive question-loading once per session (or when source file changes).
-    silver_path = Path(data_root).resolve() / "silver" / f"{exam_slug}_questions.json"
     file_mtime = silver_path.stat().st_mtime if silver_path.exists() else 0
     cache_key = (data_root, exam_slug, file_mtime)
     if st.session_state.get("_questions_cache_key") != cache_key:
@@ -341,250 +840,33 @@ def main() -> None:
         ready = st.session_state["_questions_ready"]
         msg = st.session_state["_questions_msg"]
 
-    if ready:
-        st.sidebar.success(msg)
-    else:
-        st.sidebar.error(msg)
+    if not ready:
+        st.error(msg)
         st.stop()
 
-    page = st.sidebar.radio(
-        "Navigation",
-        ["Practice", "History"],
-        index=0,
-    )
+    from datetime import date
+    st.session_state["_today"] = date.today().isoformat()
+    st.session_state.setdefault("active_session_id", None)
+    st.session_state.setdefault("page", "Practice")
+    if st.session_state.get("_goto_page"):
+        st.session_state["page"] = st.session_state.pop("_goto_page")
 
-    if page == "History":
+    in_session = st.session_state.get("page") == "Practice" and st.session_state.get("active_session_id")
+    if not in_session:
+        st.markdown(
+            f"<div class='topbar'><div class='brand'><div class='logo'>✓</div>Exam Trainer</div>"
+            f"<span class='exam-badge'>{exam_slug.upper()}</span></div>",
+            unsafe_allow_html=True,
+        )
+        st.segmented_control("Page", ["Practice", "Dashboard", "History"], key="page", label_visibility="collapsed")
+
+    page = st.session_state.get("page") or "Practice"
+    if page == "Dashboard":
+        render_dashboard(db)
+    elif page == "History":
         render_history(db)
-        return
-
-    # ==================== PRACTICE PAGE ====================
-    st.subheader("Practice")
-    sessions = db.list_sessions()
-    in_progress_sessions = [s for s in sessions if s["status"] == "in_progress"]
-
-    if "active_session_id" not in st.session_state:
-        st.session_state["active_session_id"] = None
-
-    # === START NEW SESSION ===
-    with st.expander("➕ Start New Session", expanded=True):
-        col_name, col_btn = st.columns([3, 1])
-        with col_name:
-            default_session_name = f"My {exam_slug.upper()} Session"
-            name = st.text_input("Session name", value=default_session_name, key="new_session_name")
-        with col_btn:
-            if st.button("Create", type="primary", use_container_width=True):
-                all_qcodes = db.get_cached_question_codes()
-                session_id = db.create_session(name=name, source_docx=source_ref)
-                db.create_round(session_id=session_id, round_number=1, qcodes=all_qcodes)
-                st.session_state["active_session_id"] = session_id
-                st.success(f"✓ Created session #{session_id} with {len(all_qcodes)} questions")
-                st.rerun()
-
-    # === CONTINUE SESSION ===
-    if in_progress_sessions:
-        with st.expander("▶️ Continue Session"):
-            for s in in_progress_sessions:
-                current_round_no = int(s["current_round"])
-                col_info, col_btn = st.columns([4, 1])
-                with col_info:
-                    st.markdown(
-                        f"**#{s['id']} — {s['name']}** | Round {current_round_no} | {s['created_at'][:10]}"
-                    )
-                with col_btn:
-                    if st.button("Open", key=f"open_session_{s['id']}", use_container_width=True):
-                        st.session_state["active_session_id"] = s["id"]
-                        st.rerun()
-
-    # === NO SESSION SELECTED ===
-    if not st.session_state.get("active_session_id"):
-        if not in_progress_sessions:
-            st.info("No active sessions. Create a new one above.")
-        return
-
-    # === ACTIVE SESSION ===
-    session_id = int(st.session_state["active_session_id"])
-    session = db.get_session(session_id)
-    if not session:
-        st.warning("Session not found.")
-        st.session_state["active_session_id"] = None
-        st.rerun()
-
-    st.divider()
-    st.markdown(f"### Session #{session['id']} — {session['name']}")
-
-    current_round_no = int(session["current_round"])
-    round_row = db.get_round(session_id, current_round_no)
-
-    # === CHECK IF ROUND COMPLETED ===
-    if not round_row:
-        prev_round_no = current_round_no - 1
-        if prev_round_no > 0:
-            prev_round = db.get_round(session_id, prev_round_no)
-            if prev_round:
-                prev_questions = db.get_round_questions(int(prev_round["id"]))
-                prev_answers = db.get_round_answers(int(prev_round["id"]))
-                failed_qcodes = [
-                    q["qcode"]
-                    for q in prev_questions
-                    if not (prev_answers.get(q["qcode"], {}).get("is_correct") is True)
-                ]
-
-                st.markdown(f"#### Round {prev_round_no} Completed")
-                correct_count = sum(
-                    1
-                    for q in prev_questions
-                    if prev_answers.get(q["qcode"], {}).get("is_correct") is True
-                )
-                st.metric("Score", f"{correct_count}/{len(prev_questions)}")
-
-                col1, col2, col3 = st.columns(3)
-                with col1:
-                    if st.button("➕ Retry All Questions", type="primary", use_container_width=True):
-                        all_qcodes = db.get_question_codes()
-                        db.create_round(session_id, current_round_no, all_qcodes)
-                        st.rerun()
-
-                with col2:
-                    if failed_qcodes:
-                        if st.button(
-                            f"🔄 Retry Failed ({len(failed_qcodes)})",
-                            use_container_width=True,
-                        ):
-                            db.create_round(session_id, current_round_no, failed_qcodes)
-                            st.rerun()
-                    else:
-                        st.success("✅ All correct!")
-
-                with col3:
-                    if st.button("📊 View History", use_container_width=True):
-                        st.session_state["view_history"] = True
-                        st.rerun()
-            else:
-                st.info("Session complete. Start a new one or view history.")
-        else:
-            st.info("No round created yet.")
-        return
-
-    # === ACTIVE ROUND QUESTIONS ===
-    round_id = int(round_row["id"])
-    round_questions = db.get_round_questions(round_id)
-    qcodes = [q["qcode"] for q in round_questions]
-    answers = db.get_round_answers(round_id)
-
-    stats = db.get_round_stats(round_id, qcodes)
-
-    # === METRICS & NAVIGATION ===
-    metric_cols = st.columns(5)
-    metric_cols[0].metric("Questions", len(qcodes))
-    metric_cols[1].metric("Open", stats["open"])
-    metric_cols[2].metric("Filled", stats["filled"])
-    metric_cols[3].metric("Checked", stats["checked"])
-    metric_cols[4].metric("Correct", stats["correct"])
-
-    st.caption(
-        f"Round {round_row['round_number']} | {len(qcodes)} questions"
-    )
-
-    # === QUESTION NAVIGATOR ===
-    nav_cols = st.columns(10)
-    for i, q in enumerate(round_questions):
-        icon = get_status_icon(answers.get(q["qcode"], {}))
-        with nav_cols[i % 10]:
-            if st.button(f"{icon} {q['qcode']}", key=f"nav_{round_id}_{q['qcode']}", use_container_width=True):
-                st.session_state["question_idx"] = i
-
-    if "question_idx" not in st.session_state:
-        st.session_state["question_idx"] = 0
-
-    idx = int(st.session_state.get("question_idx", 0))
-    if idx < 0:
-        idx = 0
-    if idx >= len(round_questions):
-        idx = len(round_questions) - 1
-
-    q = round_questions[idx]
-    existing_answer = answers.get(q["qcode"], {})
-
-    # === QUESTION DISPLAY ===
-    render_question_display(q)
-
-    # === ANSWER EDITOR ===
-    st.divider()
-    st.subheader("Your Answer")
-    answer_payload = render_answer_editor(q, existing_answer, key_prefix=f"r{round_id}_{q['qcode']}")
-
-    # === ACTION BUTTONS ===
-    st.divider()
-    col_actions = st.columns(5)
-    with col_actions[0]:
-        if st.button("✓ Save answer", type="primary", use_container_width=True):
-            db.upsert_answer(
-                round_id=round_id,
-                qcode=q["qcode"],
-                answer_payload=answer_payload,
-                is_checked=False,
-                is_correct=None,
-                feedback="",
-            )
-            st.success("✓ Saved")
-            st.rerun()
-
-    with col_actions[1]:
-        if st.button("🔍 Check this", use_container_width=True):
-            result = evaluate_answer(q, answer_payload)
-            db.upsert_answer(
-                round_id=round_id,
-                qcode=q["qcode"],
-                answer_payload=answer_payload,
-                is_checked=True,
-                is_correct=bool(result["is_correct"]),
-                feedback=result.get("feedback", ""),
-            )
-            st.rerun()
-
-    with col_actions[2]:
-        if st.button("← Prev", use_container_width=True):
-            st.session_state["question_idx"] = max(0, idx - 1)
-            st.rerun()
-
-    with col_actions[3]:
-        if st.button("Next →", use_container_width=True):
-            st.session_state["question_idx"] = min(len(round_questions) - 1, idx + 1)
-            st.rerun()
-
-    with col_actions[4]:
-        if st.button("📤 Submit Round", type="primary", use_container_width=True):
-            correct_count, total, failed_qcodes = submit_and_check_round(
-                db,
-                session,
-                round_row,
-                round_questions,
-            )
-            st.rerun()
-
-    # === RESULT / FEEDBACK ===
-    refreshed_answer = db.get_answer(round_id, q["qcode"])
-    if refreshed_answer and refreshed_answer.get("is_checked"):
-        st.divider()
-        if refreshed_answer.get("is_correct"):
-            st.success("✅ **Correct!**")
-        else:
-            st.error("❌ **Not correct yet.**")
-
-        if refreshed_answer.get("feedback"):
-            with st.expander("Check details", expanded=True):
-                st.markdown(refreshed_answer["feedback"])
-
-        if q.get("explanation"):
-            with st.expander("📖 Explanation", expanded=True):
-                st.info(q["explanation"])
-
-        answer_images = q.get("images_answer") or []
-        if answer_images:
-            st.markdown("**Answer attachment**")
-            for img_path in answer_images:
-                st.image(img_path, width=600)
-
+    else:
+        render_practice(db, exam_slug, source_ref)
 
 
 if __name__ == "__main__":

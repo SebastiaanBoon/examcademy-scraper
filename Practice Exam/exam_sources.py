@@ -142,6 +142,51 @@ def _extract_question_content_from_raw_html(base_dir: Path, source_page: Any, qu
     return _question_content_from_tag(content)
 
 
+def _load_case_studies(data_root: Path, exam_slug: str) -> Dict[int, Dict[str, Any]]:
+    """Load case_studies.json: shared case study text per exam, keyed by question number."""
+    path = data_root / "case_studies.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        out: Dict[int, Dict[str, Any]] = {}
+        for case in data.get(exam_slug, {}).get("cases", []):
+            for num in case.get("questions", []):
+                out[int(num)] = case
+        return out
+    except Exception:
+        return {}
+
+
+def _load_cases_missing(data_root: Path, exam_slug: str) -> set:
+    """Question numbers that depend on a case study that is not in the source ("zonder_case")."""
+    path = data_root / "case_studies.json"
+    if not path.exists():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {int(n) for n in data.get(exam_slug, {}).get("zonder_case", [])}
+    except Exception:
+        return set()
+
+
+def _strip_case_from_host(question: Dict[str, Any], case: Dict[str, Any]) -> None:
+    """Remove the embedded case study text from the question that carried it on the scrape."""
+    start_marker = case.get("strip_from")
+    end_marker = case.get("strip_to")
+    if not start_marker or not end_marker:
+        return
+    html = question.get("question_html") or ""
+    a, b = html.find(start_marker), html.find(end_marker)
+    if a == -1 or b == -1 or b < a:
+        return
+    question["question_html"] = (html[:a] + html[b:]).strip()
+    # Markdown and plain text copies still hold the case text; the html is what the app shows.
+    question["question_markdown"] = ""
+    plain = BeautifulSoup(question["question_html"], "lxml").get_text(" ", strip=True)
+    question["question_text"] = re.sub(r"\s+", " ", plain).strip()
+
+
 def _load_image_fixups(data_root: Path, exam_slug: str) -> Dict[int, Dict[str, Any]]:
     """Load image_fixups.json — written by /analyze-exam-images in Claude Code."""
     fixups_path = data_root / "image_fixups.json"
@@ -173,6 +218,8 @@ def load_exam_questions(data_root: str | Path, exam_slug: str) -> List[Dict[str,
 
     bronze_questions = _bronze_map(bronze_dir)
     image_fixups = _load_image_fixups(base_dir, exam_slug)
+    case_studies = _load_case_studies(base_dir, exam_slug)
+    cases_missing = _load_cases_missing(base_dir, exam_slug)
 
     source_questions = silver_questions if silver_questions else list(bronze_questions.values())
     merged: List[Dict[str, Any]] = []
@@ -210,6 +257,20 @@ def load_exam_questions(data_root: str | Path, exam_slug: str) -> List[Dict[str,
             for key, value in fixup.items():
                 question[key] = deepcopy(value)
 
+        case = case_studies.get(question_number or -1)
+        if case:
+            case_html = case.get("html", "")
+            if case.get("verbatim") is False:
+                case_html += (
+                    "<p><em>Samenvatting in eigen woorden, de bron-tekst is niet in de scrape aanwezig. "
+                    f"Bron: {case.get('source_url', '')}</em></p>"
+                )
+            question["case_study"] = case_html
+            if case.get("host_question") == question_number:
+                _strip_case_from_host(question, case)
+
+        question["case_missing"] = 1 if (question_number in cases_missing and not case) else 0
+
         qcode = question.get("qcode") or (f"Q{question_number}" if question_number is not None else "")
         options = _convert_options(question.get("options", {}))
         correct_answer = _normalize_correct_answer(question.get("correct_answer"))
@@ -223,6 +284,49 @@ def load_exam_questions(data_root: str | Path, exam_slug: str) -> List[Dict[str,
         question["available_values"] = list(question.get("available_values") or [])
         question["statements"] = list(question.get("statements") or [])
         question["select_count"] = select_count
+
+        # Guard: clear obviously wrong correct_answer values that come from bronze parsing
+        # errors. Only applied when the fixup did NOT supply a correct_answer.
+        if not fixup.get("correct_answer"):
+            # Case 1: HOTSPOT items whose values don't appear in their dropdown group
+            # (bronze parser extracted HTML value attrs like "lv"/"v" instead of text)
+            if correct_answer.get("mode") == "items" and question["dropdown_groups"]:
+                dg = question["dropdown_groups"]
+                all_values_valid = all(
+                    item.get("value") in dg.get(item.get("label"), [])
+                    for item in correct_answer.get("items", [])
+                )
+                if not all_values_valid:
+                    question["correct_answer"] = {}
+                    correct_answer = {}
+            # Case 2: single-letter "answer" mode with no options — misidentified as MC
+            # (e.g. a HOTSPOT image question where the image analysis returned "B")
+            elif (correct_answer.get("mode") == "answer"
+                    and re.fullmatch(r"[A-Fa-f]", str(correct_answer.get("value", "")))
+                    and not options
+                    and not question["dropdown_groups"]):
+                question["correct_answer"] = {}
+                correct_answer = {}
+            # Case 3: mode=items where item values are clearly garbled.
+            # Covers two sub-cases:
+            #   a) no dropdown_groups/available_values/statements and values are
+            #      empty, ≤3 chars, or start with parsing artifacts (|, :, //)
+            #   b) available_values IS set but ALL item values are empty strings
+            #      (bronze found the slot labels but not the correct values)
+            elif correct_answer.get("mode") == "items":
+                items = correct_answer.get("items", [])
+                def _is_garbled(v: str) -> bool:
+                    v = (v or "").strip()
+                    return (not v or len(v) <= 3
+                            or v.startswith("|") or v.startswith(":")
+                            or v.startswith("//") or "�" in v)
+                no_interactive = (not question["dropdown_groups"]
+                                  and not question["available_values"]
+                                  and not question["statements"])
+                all_empty = items and all(not (i.get("value") or "").strip() for i in items)
+                if (no_interactive and any(_is_garbled(i.get("value", "")) for i in items)) or all_empty:
+                    question["correct_answer"] = {}
+                    correct_answer = {}
 
         # Auto-derive interactive fields from correct_answer for image-only questions
         ca_items = correct_answer.get("items", []) if correct_answer.get("mode") == "items" else []
@@ -253,6 +357,7 @@ def load_exam_questions(data_root: str | Path, exam_slug: str) -> List[Dict[str,
         question["question_html"] = str(question.get("question_html") or "").strip()
         question["topic"] = str(question.get("topic") or "").strip()
         question["explanation"] = str(question.get("explanation") or "").strip()
+        question["case_study"] = str(question.get("case_study") or "").strip()
 
         merged.append(question)
 

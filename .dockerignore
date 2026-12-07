@@ -1,0 +1,10 @@
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.bak*
+brons/
+silver/
+.git
+.vscode
+.claude
+config.json

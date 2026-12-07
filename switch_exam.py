@@ -1,11 +1,11 @@
 """
-Switch to a different exam — or refresh the current one.
+Switch to a different exam, or re-scrape the current one from scratch.
 
 Usage:
-    python switch_exam.py az-305
-    python switch_exam.py az-305   # same exam → still wipes and refreshes
+    python switch_exam.py az-305   # switch to a new exam
+    python switch_exam.py dp-600   # re-scrape the current exam from scratch
 
-Always deletes brons/ and silver/ so no stale images or JSON bleed through.
+Updates config.json and removes stale brons/ and silver/ data.
 """
 import json
 import re
@@ -29,25 +29,24 @@ def main():
 
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
     old_code = cfg.get("exam_code", "")
+
     cfg["exam_code"] = exam_code
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-
     if old_code == exam_code:
-        print(f"config.json: {exam_code!r} (same exam, refreshing)")
+        print(f"config.json: {exam_code!r} (unchanged) — wiping scraped data for a fresh re-scrape")
     else:
-        print(f"config.json: {old_code!r} -> {exam_code!r}")
+        print(f"config.json: {old_code!r} → {exam_code!r}")
 
     for folder in ("brons", "silver"):
         p = Path(folder)
         if p.exists():
             shutil.rmtree(p)
-        p.mkdir()
-        print(f"Cleared {folder}/")
+            print(f"Deleted {folder}/")
 
     print("\nNext steps:")
     print("  python scraper.py")
     print("  python pipeline.py")
-    print("  /analyze-exam-images   (in Claude Code)")
+    print("  /analyze-exam-images   (in Claude Code, if needed)")
     print("  python preload_db.py")
     print('  cd "Practice Exam" && streamlit run app.py')
 

@@ -8,3 +8,4 @@ Practice Exam/exam_app.db
 __pycache__/
 .vscode/
 .claude/
+case_studies.json

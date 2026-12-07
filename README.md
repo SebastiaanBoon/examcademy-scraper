@@ -70,7 +70,9 @@ Open Claude Code in this folder and run:
 /analyze-exam-images
 ```
 
-Claude Code reads every answer image, identifies what is selected/placed, and writes the results to `image_fixups.json`. Takes about 2 minutes per exam.
+Claude Code reads every question image and answer image and writes two things per question to `image_fixups.json`: the answer options (all dropdown values or draggable items from the question image) and the correct answer. Without the options the app can only show a free text box instead of dropdowns. The command also re-checks questions that already have an entry and fills in missing options, then runs `preload_db.py` and verifies that no image question is left as `TEXT`.
+
+**Run `/analyze-exam-images` again whenever questions show up as a text box in the app** (for example after a re-scrape); it is safe to repeat.
 
 > **Why Claude Code instead of OCR?**
 > It reads images natively, understands dropdowns/checkboxes/drag-slots visually,
