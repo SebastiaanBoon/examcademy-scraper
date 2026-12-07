@@ -35,14 +35,9 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:v${{ github.run_number }}
-      # The App Service pulls :latest again when this webhook is called. The webhook needs SCM basic
-      # authentication, which is disabled on this app, so it answers 401. Until there is a service principal
-      # or OIDC login, a failed call is only a warning and the app is restarted by hand after the push:
-      # az webapp restart -g cafeboonresourcegroup -n exam-trainer-cafeboon
+      # The App Service pulls :latest again when this webhook is called.
       - name: Redeploy App Service
         env:
           CD_WEBHOOK: ${{ secrets.APPSERVICE_CD_WEBHOOK }}
         if: ${{ env.CD_WEBHOOK != '' }}
-        continue-on-error: true
-        run: |
-          curl -fsS -X POST "$CD_WEBHOOK" -o /dev/null || echo "::warning::Webhook redeploy failed (SCM basic auth is disabled), restart the web app by hand."
+        run: curl -fsS -X POST "$CD_WEBHOOK" -o /dev/null
