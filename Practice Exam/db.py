@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import time
 import random
 import re
@@ -15,13 +16,70 @@ def utc_now() -> str:
     return datetime.utcnow().isoformat(timespec="seconds") + "Z"
 
 
+class _Conn(sqlite3.Connection):
+    """Connection that copies the database to persistent storage after every committed write."""
+
+    owner: Any = None
+
+    def __exit__(self, exc_type, exc, tb):
+        result = super().__exit__(exc_type, exc, tb)
+        if exc_type is None and self.total_changes > 0 and self.owner is not None:
+            self.owner.sync_to_persistent()
+        return result
+
+
 class ExamDB:
+    """SQLite database.
+
+    On Azure the persistent copy sits on a network share, where every query costs tens to hundreds of
+    milliseconds. When EXAM_LOCAL_DB_DIR is set, the database is copied to local disk at startup and all
+    reads and writes use that copy. Every write is copied back to the persistent file before it returns
+    (write-through), so progress survives a restart.
+    """
+
     def __init__(self, db_path: str = "exam_app.db") -> None:
+        self.persistent_path = db_path
         self.db_path = db_path
+        self._sync_lock = threading.Lock()
+        local_dir = os.environ.get("EXAM_LOCAL_DB_DIR")
+        if local_dir:
+            os.makedirs(local_dir, exist_ok=True)
+            local = os.path.join(local_dir, os.path.basename(db_path))
+            t = time.perf_counter()
+            if os.path.exists(db_path):
+                self._copy_db(db_path, local)
+                self.db_path = local
+                print(f"[db] startup copy to local disk {(time.perf_counter() - t) * 1000:.0f}ms", flush=True)
+            else:
+                self.db_path = local
+                if os.path.exists(local):
+                    os.remove(local)
         self._init_db()
+        if self.db_path != self.persistent_path and not os.path.exists(self.persistent_path):
+            self.sync_to_persistent()
+
+    @staticmethod
+    def _copy_db(src_path: str, dst_path: str) -> None:
+        src = sqlite3.connect(src_path)
+        dst = sqlite3.connect(dst_path, timeout=30)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
+    def sync_to_persistent(self) -> None:
+        if self.db_path == self.persistent_path:
+            return
+        with self._sync_lock:
+            t = time.perf_counter()
+            self._copy_db(self.db_path, self.persistent_path)
+            if os.environ.get("EXAM_TIMING"):
+                print(f"[timing] db.sync_to_persistent {(time.perf_counter() - t) * 1000:.1f}ms", flush=True)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=_Conn)
+        conn.owner = self
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -400,6 +458,11 @@ class ExamDB:
                 """,
                 (session_id, round_number),
             ).fetchone()
+            return dict(row) if row else None
+
+    def get_round_by_id(self, round_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM rounds WHERE id = ?", (round_id,)).fetchone()
             return dict(row) if row else None
 
     def get_current_round(self, session_id: int) -> Optional[Dict[str, Any]]:

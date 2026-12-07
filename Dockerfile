@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     EXAM_DATA_ROOT=/data \
     EXAM_DB_PATH=/data/exam_app.db \
-    EXAM_SLUG=az-305
+    EXAM_SLUG=az-305 \
+    EXAM_LOCAL_DB_DIR=/tmp/exam-local
 
 WORKDIR /app
 COPY requirements-app.txt .

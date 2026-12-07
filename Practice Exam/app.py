@@ -55,6 +55,13 @@ def timed(label: str):
         print(f"[timing] {label} {(time.perf_counter() - t) * 1000:.1f}ms", file=sys.stdout, flush=True)
 
 
+@lru_cache(maxsize=4)
+def _silver_mtime(path: str) -> float:
+    """The source file does not change while the app runs, so do not stat the network share on every rerun."""
+    p = Path(path)
+    return p.stat().st_mtime if p.exists() else 0
+
+
 def _safe_index(options: List[str], value: str) -> Optional[int]:
     try:
         return options.index(value)
@@ -62,6 +69,7 @@ def _safe_index(options: List[str], value: str) -> Optional[int]:
         return None
 
 
+@lru_cache(maxsize=512)
 def resolve_image(path_value: str) -> Optional[str]:
     """Image paths in the database were stored on Windows. Make them work on any OS and from any folder."""
     if not path_value:
@@ -79,10 +87,15 @@ def resolve_image(path_value: str) -> Optional[str]:
     return None
 
 
-@lru_cache(maxsize=256)
-def _image_data_uri(resolved: str) -> str:
+@st.cache_data(show_spinner=False, max_entries=128)
+def _image_data_uri_cached(resolved: str, mtime: float) -> str:
+    """Encoded once per path and modification time, then served from memory."""
     mime = mimetypes.guess_type(resolved)[0] or "image/png"
     return f"data:{mime};base64," + base64.b64encode(Path(resolved).read_bytes()).decode("ascii")
+
+
+def _image_data_uri(resolved: str) -> str:
+    return _image_data_uri_cached(resolved, os.stat(resolved).st_mtime)
 
 
 def show_image(path_value: str, **kwargs: Any) -> None:
@@ -233,6 +246,11 @@ h1, h2, h3 {letter-spacing: -0.01em;}
 .st-key-navgrid [data-testid="stHorizontalBlock"] {gap:.3rem;}
 .st-key-navgrid .stButton > button {min-height:2.1rem; padding:0 .2rem; font-size:.8rem;}
 
+.navlinks {display:flex; flex-wrap:wrap; gap:.3rem; margin:.4rem 0;}
+.navlinks a {flex:1 1 calc(10% - .3rem); min-width:calc(10% - .3rem); text-align:center; padding:.35rem .1rem; font-size:.8rem;
+  border:1px solid var(--line); border-radius:10px; text-decoration:none !important; color:inherit !important;}
+.navlinks a.cur {background:var(--accent); border-color:var(--accent); color:#fff !important;}
+
 button[kind="primary"], [data-testid="stBaseButton-primary"] {background:var(--accent) !important; border-color:var(--accent) !important; color:#fff !important;}
 button[kind="primary"]:hover {filter:brightness(1.08);}
 button[kind="primary"]:disabled {opacity:.4;}
@@ -251,6 +269,7 @@ div[data-testid="stMetric"] {border:1px solid var(--line); border-radius:14px; p
   .st-key-actionbar button {padding:0 .3rem !important; gap:.15rem; font-size:.85rem;}
   .st-key-actionbar button p, .st-key-actionbar button div {white-space:nowrap !important;}
   .st-key-actionbar [data-testid="stPopover"] button svg {display:none;}
+  .navlinks a {flex:1 1 calc(16% - .3rem); min-width:calc(16% - .3rem);}
   .st-key-navgrid [data-testid="stHorizontalBlock"] {flex-wrap:wrap !important;}
   .st-key-navgrid [data-testid="stColumn"] {min-width:calc(16% - .3rem) !important; flex:1 1 calc(16% - .3rem) !important;}
 }
@@ -311,6 +330,30 @@ def _normalized(payload: Dict[str, Any]) -> str:
 
 def close_session() -> None:
     st.session_state["active_session_id"] = None
+    st.session_state["_view_round_id"] = None
+
+
+def apply_url_once(db: ExamDB) -> None:
+    """On first load: ?ronde=<id>&q=<position> opens that round at that position, no parameters resume the latest open session."""
+    if st.session_state.get("_url_applied"):
+        return
+    st.session_state["_url_applied"] = True
+    qp = st.query_params
+    rid = str(qp.get("ronde", ""))
+    if rid.isdigit():
+        r = db.get_round_by_id(int(rid))
+        if r:
+            st.session_state["active_session_id"] = int(r["session_id"])
+            st.session_state["_view_round_id"] = int(r["id"])
+            st.session_state["_idx_round_id"] = int(r["id"])
+            pos = str(qp.get("q", "1"))
+            st.session_state["question_idx"] = max(int(pos) - 1, 0) if pos.isdigit() else 0
+            return
+    if not qp.get("ronde") and not st.session_state.get("active_session_id"):
+        for s in db.list_sessions():
+            if s["status"] == "in_progress":
+                st.session_state["active_session_id"] = int(s["id"])
+                break
 
 
 # ---------------------------------------------------------------- question rendering
@@ -696,7 +739,15 @@ def render_practice(db: ExamDB, exam_slug: str, source_ref: str) -> None:
         st.rerun()
 
     current_round_no = int(session["current_round"])
-    round_row = db.get_round(int(session["id"]), current_round_no)
+    round_row = None
+    view_id = st.session_state.get("_view_round_id")
+    if view_id:
+        round_row = db.get_round_by_id(int(view_id))
+        if not round_row or int(round_row["session_id"]) != int(session["id"]) or round_row.get("status") == "completed":
+            round_row = None
+            st.session_state["_view_round_id"] = None
+    if not round_row:
+        round_row = db.get_round(int(session["id"]), current_round_no)
     if not round_row:
         render_round_completed(db, session, current_round_no)
         return
@@ -757,6 +808,11 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
     q = db.get_question(qcodes[idx])
     existing_answer = answers.get(q["qcode"], {})
 
+    # Keep the address bar on this round and position, so refresh, back and shared links land here.
+    want_qp = {"ronde": str(round_id), "q": str(idx + 1)}
+    if dict(st.query_params) != want_qp:
+        st.query_params.from_dict(want_qp)
+
     # Header
     head_l, head_r = st.columns([3, 2], vertical_alignment="center")
     with head_l:
@@ -783,18 +839,14 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
             f2.button("Next open question", on_click=_go_to_question, args=(next_open,), width="stretch")
         wanted = {"All": None, "Open": {"open"}, "Wrong": {"wrong"}, "Answered": {"answered", "correct", "wrong"}}[nav_filter or "All"]
         visible = [i for i, qc in enumerate(qcodes) if wanted is None or answer_state(answers.get(qc, {})) in wanted]
-        with st.container(key="navgrid"):
-            per_row = 10
-            for start in range(0, len(visible), per_row):
-                cols = st.columns(per_row)
-                for col, i in zip(cols, visible[start:start + per_row]):
-                    stt = answer_state(answers.get(qcodes[i], {}))
-                    col.button(
-                        f"{STATE_ICON[stt]} {i + 1}", key=f"nav_{round_id}_{qcodes[i]}", width="stretch",
-                        type="primary" if i == idx else "secondary", on_click=_go_to_question, args=(i,),
-                    )
-            if not visible:
-                st.caption("Nothing here.")
+        # One markdown block with links instead of hundreds of Streamlit buttons: a link is a URL
+        # (?ronde=<id>&q=<position>), so it can be opened, refreshed and shared.
+        links = "".join(
+            f"<a class='{'cur' if i == idx else ''}' href='?ronde={round_id}&q={i + 1}'>"
+            f"{STATE_ICON[answer_state(answers.get(qcodes[i], {}))]} {i + 1}</a>"
+            for i in visible
+        )
+        st.markdown(f"<div class='navlinks'>{links or 'Nothing here.'}</div>", unsafe_allow_html=True)
 
     if os.environ.get("EXAM_TIMING"):
         print(f"[timing] render.nav_overview {(time.perf_counter() - _t_nav) * 1000:.1f}ms", flush=True)
@@ -877,7 +929,7 @@ def _main() -> None:
     silver_path = DEFAULT_DATA_ROOT / "silver" / f"{exam_slug}_questions.json"
     source_ref = str(silver_path)
 
-    file_mtime = silver_path.stat().st_mtime if silver_path.exists() else 0
+    file_mtime = _silver_mtime(str(silver_path))
     cache_key = (data_root, exam_slug, file_mtime)
     if st.session_state.get("_questions_cache_key") != cache_key:
         ready, msg = load_questions_if_needed(db, data_root, exam_slug)
@@ -891,6 +943,8 @@ def _main() -> None:
     if not ready:
         st.error(msg)
         st.stop()
+
+    apply_url_once(db)
 
     from datetime import date
     st.session_state["_today"] = date.today().isoformat()
@@ -907,6 +961,9 @@ def _main() -> None:
             unsafe_allow_html=True,
         )
         st.segmented_control("Page", ["Practice", "Dashboard", "History"], key="page", label_visibility="collapsed")
+
+    if not in_session and len(st.query_params):
+        st.query_params.clear()
 
     page = st.session_state.get("page") or "Practice"
     if page == "Dashboard":
