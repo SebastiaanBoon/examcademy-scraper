@@ -450,7 +450,7 @@ def evaluate_answer(question: Dict[str, Any], user_answer: Dict[str, Any]) -> Di
                 ok = actual == expected
                 return {
                     "is_correct": ok,
-                    "feedback": "" if ok else f"Expected: {expected}",
+                    "feedback": "" if ok else f"Expected: {expected}. Got: {actual or '(none)'}",
                 }
             else:
                 # Multi-choice (AB, BD, etc.) - order doesn't matter, just matching set
@@ -505,12 +505,12 @@ def evaluate_answer(question: Dict[str, Any], user_answer: Dict[str, Any]) -> Di
 
         feedback_lines = []
         for check in checks:
+            # Tab-separated so the app can show one block per item: status, label, your answer, correct answer.
             status = "✓" if check["ok"] else "✗"
+            clean = lambda t: " ".join(str(t).split())
             feedback_lines.append(
-                f"{status} {check['label']}: {check['actual'] or '(empty)'}"
+                "\t".join([status, clean(check["label"]), clean(check["actual"]), clean(check["expected"])])
             )
-            if not check["ok"]:
-                feedback_lines.append(f"  Expected: {check['expected']}")
 
         return {
             "is_correct": all_ok,

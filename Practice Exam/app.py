@@ -236,6 +236,24 @@ h1, h2, h3 {letter-spacing: -0.01em;}
 .result {border-radius:14px; padding:.85rem 1rem; font-weight:600; margin:.6rem 0;}
 .result.ok {background:var(--ok-soft); color:var(--ok);} .result.bad {background:var(--bad-soft); color:var(--bad);}
 
+/* check details */
+.cd {display:flex; flex-direction:column; gap:.5rem; margin:.2rem 0;}
+.cd-item {border:1px solid var(--line); border-left-width:4px; border-radius:10px; padding:.55rem .8rem; min-width:0;}
+.cd-item.ok {border-left-color:var(--ok); background:var(--ok-soft);}
+.cd-item.bad {border-left-color:var(--bad); background:var(--bad-soft);}
+.cd-label {font-weight:700; line-height:1.4; overflow-wrap:anywhere;}
+.cd-item.ok .cd-mark {color:var(--ok);} .cd-item.bad .cd-mark {color:var(--bad);}
+.cd-mark {font-weight:800; margin-right:.4rem;}
+.cd-line {display:flex; gap:.5rem; margin-top:.2rem; font-size:.92rem; line-height:1.4;}
+.cd-line .k {flex:0 0 7.2rem; color:var(--muted); font-size:.8rem; font-weight:600; padding-top:.1rem;}
+.cd-line .v {flex:1 1 auto; min-width:0; overflow-wrap:anywhere;}
+.cd-item.bad .cd-line.you .v {color:var(--bad); font-weight:600;}
+.cd-line.right .v {color:var(--ok); font-weight:600;}
+@media (max-width: 640px) {
+  .cd-line {flex-direction:column; gap:0;}
+  .cd-line .k {flex:none;}
+}
+
 /* sticky action bar */
 .st-key-actionbar {position:fixed; bottom:0; left:0; right:0; z-index:999; padding:.7rem 1rem calc(.7rem + env(safe-area-inset-bottom));
   background:var(--bar-bg, rgba(255,255,255,.92)); backdrop-filter:blur(10px); border-top:1px solid var(--line);}
@@ -789,6 +807,50 @@ def render_round_completed(db: ExamDB, session: Dict[str, Any], current_round_no
             st.rerun()
 
 
+def check_details_html(feedback: str) -> str:
+    """Turn the stored check feedback into one block per item (label, your answer, correct answer)."""
+    esc = html.escape
+    items: List[Dict[str, Any]] = []
+    for raw in (feedback or "").splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        if len(parts) == 4 and parts[0] in ("✓", "✗"):
+            items.append({"ok": parts[0] == "✓", "label": parts[1], "actual": parts[2], "expected": parts[3]})
+            continue
+        m = re.match(r"^\s+Expected: (.*)$", raw)
+        if m and items and not items[-1]["ok"]:  # older format: expected value on its own line
+            items[-1]["expected"] = m.group(1)
+            continue
+        m = re.match(r"^([✓✗]) (.*?):{1,2} (.*)$", raw)
+        if m:  # older format: "✓ Label:: value"
+            items.append({"ok": m.group(1) == "✓", "label": m.group(2), "actual": m.group(3), "expected": ""})
+            continue
+        m = re.match(r"^Expected: (.*?)(?: \(any order\))?(?:\. Got: (.*))?$", raw)
+        if m:  # multiple choice
+            items.append({"ok": False, "label": "", "actual": m.group(2) or "", "expected": m.group(1), "no_actual": m.group(2) is None})
+            continue
+        return ""  # unknown format: caller falls back to plain text
+    if not items:
+        return ""
+
+    def line(cls: str, key: str, val: str) -> str:
+        return f"<div class='cd-line {cls}'><span class='k'>{key}</span><span class='v'>{esc(val)}</span></div>"
+
+    out = []
+    for it in items:
+        you = it["actual"] if it["actual"] and it["actual"] != "(empty)" else "-"
+        head = ""
+        if it["label"]:
+            head = (f"<div class='cd-label'><span class='cd-mark'>{'✓' if it['ok'] else '✗'}</span>"
+                    f"{esc(it['label'].rstrip(': '))}</div>")
+        body = "" if it.get("no_actual") else line("you", "Your answer", you)
+        if not it["ok"] and it["expected"]:
+            body += line("right", "Correct answer", it["expected"])
+        out.append(f"<div class='cd-item {'ok' if it['ok'] else 'bad'}'>{head}{body}</div>")
+    return f"<div class='cd'>{''.join(out)}</div>"
+
+
 def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
     round_id = int(round_row["id"])
     qcodes = db.get_round_qcodes(round_id)
@@ -885,7 +947,11 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
             st.markdown("<div class='result bad'>✕ Not correct</div>", unsafe_allow_html=True)
         if existing_answer.get("feedback"):
             with st.expander("Check details", expanded=not existing_answer.get("is_correct")):
-                st.markdown(existing_answer["feedback"])
+                details = check_details_html(existing_answer["feedback"])
+                if details:
+                    st.markdown(details, unsafe_allow_html=True)
+                else:
+                    st.markdown(existing_answer["feedback"])
         for img_path in q.get("images_answer") or []:
             show_image(img_path, width="stretch")
         if q.get("explanation"):
