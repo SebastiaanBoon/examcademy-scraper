@@ -1,4 +1,5 @@
 import functools
+import inspect
 import json
 import os
 import sys
@@ -678,5 +679,6 @@ if os.environ.get("EXAM_TIMING"):
                 print(f"[timing] db.{name} {(time.perf_counter() - t) * 1000:.1f}ms", file=sys.stdout, flush=True)
         return inner
 
-    for _n in [n for n, v in list(vars(ExamDB).items()) if callable(v) and not n.startswith("__") and n != "_sort_qcodes_numeric"]:
+    # Only plain instance methods; static methods must stay static.
+    for _n in [n for n, v in list(vars(ExamDB).items()) if inspect.isfunction(v) and not n.startswith("__")]:
         setattr(ExamDB, _n, _wrap(_n, getattr(ExamDB, _n)))
