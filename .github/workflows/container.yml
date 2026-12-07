@@ -1,0 +1,43 @@
+name: Build and deploy exam trainer
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "Practice Exam/**"
+      - Dockerfile
+      - requirements-app.txt
+      - .github/workflows/container.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/sebastiaanboon/exam-trainer
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:v${{ github.run_number }}
+      # The App Service pulls :latest again when this webhook is called.
+      - name: Redeploy App Service
+        env:
+          CD_WEBHOOK: ${{ secrets.APPSERVICE_CD_WEBHOOK }}
+        if: ${{ env.CD_WEBHOOK != '' }}
+        run: curl -fsS -X POST "$CD_WEBHOOK" -o /dev/null
