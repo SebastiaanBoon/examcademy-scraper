@@ -397,6 +397,10 @@ def render_question_display(question: Dict[str, Any], idx: int, n: int, state: s
     if question.get("question_html"):
         # Drop the hidden answer block completely, otherwise the answer letter shows up under the question.
         clean_html = re.sub(r'<div class="answer-reveal".*', "", question["question_html"], flags=re.DOTALL)
+        # The scrape lists the answer options in the question html as well. The options are shown as buttons below,
+        # so drop that list (it also marks the correct option) when the question has options of its own.
+        if question.get("options"):
+            clean_html = re.sub(r'<div class="mc-question">.*?</div>', "", clean_html, flags=re.DOTALL)
         clean_html = re.sub(r"<img[^>]*>", "", clean_html)
         clean_html = re.sub(r"<button[^>]*>\s*Hide Answer\s*</button>", "", clean_html, flags=re.IGNORECASE)
         clean_html = re.sub(r"<[^>]+>\s*Answer:\s*</[^>]+>", "", clean_html, flags=re.IGNORECASE)
