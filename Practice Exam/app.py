@@ -721,7 +721,8 @@ def render_home(db: ExamDB, exam_slug: str, source_ref: str) -> None:
             st.bar_chart(chart, x="Round", y="Score %", height=220)
 
     st.markdown("##### Sessions")
-    ordered = [s for s in sessions if open_round_of(s["rounds"])] + [s for s in sessions if not open_round_of(s["rounds"])]
+    activity = db.get_session_activity()
+    ordered = sorted(sessions, key=lambda s: (activity.get(int(s["id"]), ""), int(s["id"])), reverse=True)
     for i, s in enumerate(ordered):
         latest = s["latest"]
         open_round = open_round_of(s["rounds"])
@@ -735,7 +736,7 @@ def render_home(db: ExamDB, exam_slug: str, source_ref: str) -> None:
         else:
             body = "<div class='meta'>No round open, choose how to continue.</div>" if s["status"] != "completed" else ""
             where = "all rounds finished"
-        hero = " hero" if i == 0 and open_round else ""
+        hero = " hero" if i == 0 else ""
         st.markdown(
             f"<div class='card{hero}'><div class='title'><a class='plain' href='{href(session=s['id'])}' target='_self'>"
             f"#{s['id']} {html.escape(s['name'])}</a><span class='pill{done_cls}'>{state}</span></div>"
@@ -748,7 +749,7 @@ def render_home(db: ExamDB, exam_slug: str, source_ref: str) -> None:
                       kwargs={"session": s["id"], "round": open_round["round_number"]},
                       width="stretch", type="primary" if i == 0 else "secondary")
         c2.button("All rounds", key=f"home_open_{s['id']}", on_click=nav_to, kwargs={"session": s["id"]},
-                  width="stretch")
+                  width="stretch", type="primary" if i == 0 and not open_round else "secondary")
 
 
 # ---------------------------------------------------------------- session: all rounds

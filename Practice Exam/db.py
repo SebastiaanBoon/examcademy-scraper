@@ -634,6 +634,21 @@ class ExamDB:
             out.append(d)
         return out
 
+    def get_session_activity(self) -> Dict[int, str]:
+        """Most recent activity per session: latest answer, round start or finish, or the session itself."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id AS sid,
+                       MAX(COALESCE(s.updated_at, ''), COALESCE(s.created_at, ''),
+                           COALESCE((SELECT MAX(COALESCE(r.completed_at, r.created_at, '')) FROM rounds r WHERE r.session_id = s.id), ''),
+                           COALESCE((SELECT MAX(a.updated_at) FROM answers a JOIN rounds r2 ON r2.id = a.round_id
+                                     WHERE r2.session_id = s.id), '')) AS last
+                FROM sessions s
+                """
+            ).fetchall()
+        return {int(r["sid"]): r["last"] or "" for r in rows}
+
     def get_session_summaries(self) -> List[Dict[str, Any]]:
         """One row per session with its rounds and the score of its latest round."""
         rounds = self.get_round_summaries()
