@@ -865,7 +865,10 @@ def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[st
             a = answers.get(q["qcode"], {})
             if a.get("feedback"):
                 details = check_details_html(a["feedback"])
-                st.markdown(details, unsafe_allow_html=True) if details else st.markdown(a["feedback"])
+                if details:
+                    st.markdown(details, unsafe_allow_html=True)
+                else:
+                    st.markdown(a["feedback"])
             elif not any(_filled(v) for v in (a.get("answer") or {}).values()):
                 st.caption("Not answered.")
 
