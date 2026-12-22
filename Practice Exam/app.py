@@ -1,4 +1,5 @@
 import base64
+from datetime import date
 import contextlib
 import sys
 import time
@@ -11,6 +12,7 @@ import random
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -209,6 +211,17 @@ h1, h2, h3 {letter-spacing: -0.01em;}
   border:1px solid var(--line); margin-left:.35rem; vertical-align:middle;}
 .pill.done {background:var(--ok-soft); color:var(--ok); border-color:transparent;}
 
+/* breadcrumb and links */
+.crumbs {display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; font-size:.85rem; margin:0 0 .6rem; color:var(--muted);}
+.crumbs a {color:var(--accent) !important; text-decoration:none !important; font-weight:600;}
+.crumbs .sep {opacity:.5;}
+a.plain {color:inherit !important; text-decoration:none !important;}
+a.plain:hover {text-decoration:underline !important;}
+.rlinks {display:flex; flex-wrap:wrap; gap:.4rem; margin:.3rem 0 .8rem;}
+.rlinks a {flex:1 1 7rem; text-align:center; padding:.4rem .5rem; font-size:.85rem; border:1px solid var(--line);
+  border-radius:10px; text-decoration:none !important; color:inherit !important;}
+.rlinks a.cur {background:var(--accent); border-color:var(--accent); color:#fff !important;}
+
 /* question */
 .qhead {display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:.2rem 0 .6rem;}
 .qnum {font-weight:700; font-size:1.05rem;}
@@ -295,7 +308,7 @@ div[data-testid="stMetric"] {border:1px solid var(--line); border-radius:14px; p
 </style>
 """
 
-ROUND_TYPE_LABELS = {"all": "All questions", "wrong-only": "Wrong only", "retry": "Retry"}
+ROUND_TYPE_LABELS = {"all": "All questions", "wrong-only": "Wrong only", "retry": "Retry", "retry-all": "Repeat round"}
 
 
 def progress_bar_html(stats: Dict[str, int], total: int) -> str:
@@ -322,20 +335,6 @@ def chips_html(stats: Dict[str, int], total: int) -> str:
     )
 
 
-def session_progress(db: ExamDB, session: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, int], int]:
-    round_row = db.get_round(int(session["id"]), int(session["current_round"]))
-    if not round_row:
-        return None, {"open": 0, "filled": 0, "checked": 0, "correct": 0, "wrong": 0}, 0
-    qcodes = db.get_round_qcodes(int(round_row["id"]))
-    return round_row, db.get_round_stats(int(round_row["id"]), qcodes), len(qcodes)
-
-
-def open_session(session_id: int) -> None:
-    st.session_state["active_session_id"] = session_id
-    # Applied in main() before the page switcher is drawn (a widget key cannot change after it is drawn).
-    st.session_state["_goto_page"] = "Practice"
-
-
 def _normalized(payload: Dict[str, Any]) -> str:
     """Compare answers regardless of the order in which options were ticked."""
     def norm(v: Any) -> Any:
@@ -347,32 +346,82 @@ def _normalized(payload: Dict[str, Any]) -> str:
     return json.dumps(norm(payload or {}), sort_keys=True)
 
 
-def close_session() -> None:
-    st.session_state["active_session_id"] = None
-    st.session_state["_view_round_id"] = None
+# ---------------------------------------------------------------- routing
+# The address bar is the route. Home has no parameters, ?session=N is one session, ?session=N&round=M is one round
+# (M is the round number inside the session) and &q=K is the question position inside an open round.
+
+def _int_param(name: str) -> Optional[int]:
+    value = str(st.query_params.get(name, ""))
+    return int(value) if value.isdigit() else None
 
 
-def apply_url_once(db: ExamDB) -> None:
-    """On first load: ?ronde=<id>&q=<position> opens that round at that position, no parameters resume the latest open session."""
-    if st.session_state.get("_url_applied"):
-        return
-    st.session_state["_url_applied"] = True
+def href(**params: Any) -> str:
+    clean = {k: v for k, v in params.items() if v is not None}
+    return "?" + urlencode(clean) if clean else "?"
+
+
+def nav_to(**params: Any) -> None:
+    """Move to another route. Used as a button callback and before a rerun."""
+    st.query_params.from_dict({k: str(v) for k, v in params.items() if v is not None})
+
+
+def resolve_route(db: ExamDB) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Read the route from the URL: (session, round). Invalid parameters fall back to the nearest valid parent."""
     qp = st.query_params
-    rid = str(qp.get("ronde", ""))
-    if rid.isdigit():
-        r = db.get_round_by_id(int(rid))
-        if r:
-            st.session_state["active_session_id"] = int(r["session_id"])
-            st.session_state["_view_round_id"] = int(r["id"])
-            st.session_state["_idx_round_id"] = int(r["id"])
-            pos = str(qp.get("q", "1"))
-            st.session_state["question_idx"] = max(int(pos) - 1, 0) if pos.isdigit() else 0
-            return
-    if not qp.get("ronde") and not st.session_state.get("active_session_id"):
-        for s in db.list_sessions():
-            if s["status"] == "in_progress":
-                st.session_state["active_session_id"] = int(s["id"])
-                break
+    legacy = _int_param("ronde")  # old links: ?ronde=<global round id>&q=<position>
+    if legacy is not None and "session" not in qp:
+        r = db.get_round_by_id(legacy)
+        want = {"session": str(r["session_id"]), "round": str(r["round_number"])} if r else {}
+        if r and qp.get("q"):
+            want["q"] = str(qp.get("q"))
+        st.query_params.from_dict(want)
+    sid = _int_param("session")
+    session = db.get_session(sid) if sid is not None else None
+    rno = _int_param("round")
+    round_row = db.get_round(int(session["id"]), rno) if session and rno is not None else None
+    return session, round_row
+
+
+def sync_url(session: Optional[Dict[str, Any]], round_row: Optional[Dict[str, Any]], q: Optional[int]) -> None:
+    """Make the address bar match what is shown. Only writes when it differs, so it does not loop."""
+    want: Dict[str, str] = {}
+    if session:
+        want["session"] = str(session["id"])
+        if round_row:
+            want["round"] = str(round_row["round_number"])
+            if q:
+                want["q"] = str(q)
+    if dict(st.query_params) != want:
+        st.query_params.from_dict(want)
+
+
+def breadcrumb_html(session: Optional[Dict[str, Any]] = None, round_no: Optional[int] = None) -> str:
+    parts = ["<a href='?' target='_self'>All sessions</a>"]
+    if session:
+        label = f"Session {session['id']}"
+        parts.append(f"<a href='{href(session=session['id'])}' target='_self'>{label}</a>" if round_no else f"<span>{label}</span>")
+    if round_no:
+        parts.append(f"<span>Round {round_no}</span>")
+    return "<div class='crumbs'>" + "<span class='sep'>›</span>".join(parts) + "</div>"
+
+
+def open_round_of(rounds: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The newest round that is still in progress."""
+    open_rounds = [r for r in rounds if r["status"] != "completed"]
+    return max(open_rounds, key=lambda r: r["round_number"]) if open_rounds else None
+
+
+def start_retry(db: ExamDB, session_id: int, qcodes: List[str], round_type: str) -> None:
+    if not qcodes:
+        st.warning("There are no questions to retry.")
+        return
+    _round_id, round_no = db.create_retry_round(session_id, qcodes, round_type)
+    nav_to(session=session_id, round=round_no)
+    st.rerun()
+
+
+def stats_from_summary(r: Dict[str, Any]) -> Dict[str, int]:
+    return {"filled": r["answered"], "correct": r["correct"], "wrong": r["wrong"]}
 
 
 # ---------------------------------------------------------------- question rendering
@@ -589,96 +638,20 @@ def round_label(r: Dict[str, Any]) -> str:
     )
 
 
-def render_round_table(rounds: List[Dict[str, Any]]) -> None:
-    rows = [
-        {
-            "Session": f"#{r['session_id']} {r['session_name']}",
-            "Round": r["round_number"],
-            "Date": r["created_at"][:10],
-            "Type": ROUND_TYPE_LABELS.get(r["round_type"], r["round_type"]),
-            "Status": "Done" if r["status"] == "completed" else "In progress",
-            "Answered": f"{r['answered']}/{r['total']}",
-            "Score": f"{r['correct']}/{r['total']}",
-            "Percent": r["pct"],
-        }
-        for r in rounds
-    ]
-    st.dataframe(
-        rows, width="stretch", hide_index=True,
-        column_config={"Percent": st.column_config.ProgressColumn("Percent", min_value=0, max_value=100, format="%d%%")},
-    )
-
-
-def render_dashboard(db: ExamDB) -> None:
-    rounds = db.get_round_summaries()
-    sessions = db.get_session_summaries()
-    if not rounds:
-        st.info("No rounds yet. Go to Practice to start your first session.")
-        return
-
-    done = [r for r in rounds if r["status"] == "completed"]
-    avg = round(sum(r["pct"] for r in done) / len(done)) if done else 0
-    best = max((r["pct"] for r in done), default=0)
-
-    m = st.columns(4)
-    m[0].metric("Sessions", len(sessions))
-    m[1].metric("Rounds done", f"{len(done)} / {len(rounds)}")
-    m[2].metric("Average", f"{avg}%")
-    m[3].metric("Best", f"{best}%")
-
-    if done:
-        st.markdown("##### Score per completed round")
-        chart = [{"Round": f"#{r['session_id']}.{r['round_number']}", "Score %": r["pct"]} for r in reversed(done)]
-        st.bar_chart(chart, x="Round", y="Score %", height=220)
-
-    st.markdown("##### Sessions")
-    for s in sessions:
-        latest = s["latest"]
-        score = f"{latest['correct']}/{latest['total']} ({latest['pct']}%)" if latest else "no rounds"
-        done_cls = " done" if s["status"] == "completed" else ""
-        state = "Done" if s["status"] == "completed" else "In progress"
-        st.markdown(
-            f"<div class='card'><span class='title'>#{s['id']} {html.escape(s['name'])}</span>"
-            f"<span class='pill{done_cls}'>{state}</span>"
-            f"<div class='meta'>{s['created_at'][:10]} · {len(s['rounds'])} round(s) · latest {score} · best {s['best_pct']}%</div></div>",
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("##### All rounds")
-    render_round_table(rounds)
-
-
-def render_history(db: ExamDB) -> None:
-    sessions = db.get_session_summaries()
-    if not sessions:
-        st.info("No sessions yet.")
-        return
-
-    for s in sessions:
-        latest = s["latest"]
-        score = f"{latest['correct']}/{latest['total']} ({latest['pct']}%)" if latest else "-"
-        state = "Done" if s["status"] == "completed" else "In progress"
-        with st.expander(f"#{s['id']} {s['name']} · {state} · {len(s['rounds'])} round(s) · latest {score}"):
-            render_round_table(list(reversed(s["rounds"])))
-            c1, c2 = st.columns(2)
-            if s["status"] != "completed":
-                c1.button("Open session", key=f"hist_open_{s['id']}", on_click=open_session, args=(int(s["id"]),),
-                          width="stretch", type="primary")
-            if latest:
-                failed_qcodes = db.get_round_wrong_qcodes(latest["round_id"])
-                next_round_no = int(latest["round_number"]) + 1
-                already_next = db.get_round(int(s["id"]), next_round_no) is not None
-                if failed_qcodes and not already_next:
-                    if c2.button(f"Retry {len(failed_qcodes)} wrong from round {latest['round_number']}",
-                                 key=f"retry_round_{latest['round_id']}", width="stretch"):
-                        db.create_round(int(s["id"]), next_round_no, failed_qcodes, round_type="wrong-only")
-                        db.update_session_round(int(s["id"]), next_round_no)
-                        open_session(int(s["id"]))
-                        st.rerun()
-
-
 def _go_to_question(idx: int) -> None:
     st.session_state["question_idx"] = idx
+
+
+def score_text(r: Dict[str, Any]) -> str:
+    return f"{r['correct']}/{r['total']} ({r['pct']}%)"
+
+
+def render_topbar(exam_slug: str) -> None:
+    st.markdown(
+        f"<div class='topbar'><div class='brand'><div class='logo'>✓</div>Exam Trainer</div>"
+        f"<span class='exam-badge'>{exam_slug.upper()}</span></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_new_session_form(db: ExamDB, exam_slug: str, source_ref: str) -> None:
@@ -715,100 +688,194 @@ def render_new_session_form(db: ExamDB, exam_slug: str, source_ref: str) -> None
         else:
             session_id = db.create_session(name=name, source_docx=source_ref, shuffle_options=shuffle_options)
             db.create_round(session_id=session_id, round_number=1, qcodes=start_qcodes, round_type=round_type)
-            open_session(session_id)
             st.session_state["question_idx"] = 0
+            nav_to(session=session_id, round=1)
             st.rerun()
 
 
-def render_session_list(db: ExamDB, exam_slug: str, source_ref: str) -> None:
-    sessions = db.list_sessions()
-    in_progress = [s for s in sessions if s["status"] == "in_progress"]
+# ---------------------------------------------------------------- home: all sessions
+
+def render_home(db: ExamDB, exam_slug: str, source_ref: str) -> None:
+    render_topbar(exam_slug)
+    sessions = db.get_session_summaries()
+    rounds = db.get_round_summaries()
 
     with st.popover("New session", icon=":material/add:", width="stretch"):
         render_new_session_form(db, exam_slug, source_ref)
 
-    if not in_progress:
-        st.info("No sessions in progress. Start a new one above.")
+    if not sessions:
+        st.info("No sessions yet. Start your first session above.")
         return
 
-    st.markdown("##### Continue")
-    for i, s in enumerate(in_progress):
-        round_row, stats, total = session_progress(db, s)
-        rtype = ROUND_TYPE_LABELS.get((round_row or {}).get("round_type") or "", "")
-        hero = " hero" if i == 0 else ""
-        meta = f"Round {int(s['current_round'])}{' · ' + rtype if rtype else ''} · started {s['created_at'][:10]}"
-        body = progress_bar_html(stats, total) + chips_html(stats, total) if total else "<div class='meta'>Round finished, choose how to continue.</div>"
-        with st.container():
-            st.markdown(
-                f"<div class='card{hero}'><div class='title'>#{s['id']} {html.escape(s['name'])}</div>"
-                f"<div class='meta'>{meta}</div>{body}</div>",
-                unsafe_allow_html=True,
-            )
-            st.button(
-                "Continue" if i == 0 else "Open", key=f"open_session_{s['id']}", on_click=open_session,
-                args=(int(s["id"]),), width="stretch", type="primary" if i == 0 else "secondary",
-            )
+    done = [r for r in rounds if r["status"] == "completed"]
+    avg = round(sum(r["pct"] for r in done) / len(done)) if done else 0
+    best = max((r["pct"] for r in done), default=0)
+    m = st.columns(4)
+    m[0].metric("Sessions", len(sessions))
+    m[1].metric("Rounds done", f"{len(done)} / {len(rounds)}")
+    m[2].metric("Average", f"{avg}%")
+    m[3].metric("Best", f"{best}%")
+    if done:
+        with st.expander("Score per completed round", icon=":material/bar_chart:"):
+            chart = [{"Round": f"#{r['session_id']}.{r['round_number']}", "Score %": r["pct"]} for r in reversed(done)]
+            st.bar_chart(chart, x="Round", y="Score %", height=220)
 
-
-def render_practice(db: ExamDB, exam_slug: str, source_ref: str) -> None:
-    active = st.session_state.get("active_session_id")
-    if not active:
-        render_session_list(db, exam_slug, source_ref)
-        return
-
-    session = db.get_session(int(active))
-    if not session:
-        close_session()
-        st.rerun()
-
-    current_round_no = int(session["current_round"])
-    round_row = None
-    view_id = st.session_state.get("_view_round_id")
-    if view_id:
-        round_row = db.get_round_by_id(int(view_id))
-        if not round_row or int(round_row["session_id"]) != int(session["id"]) or round_row.get("status") == "completed":
-            round_row = None
-            st.session_state["_view_round_id"] = None
-    if not round_row:
-        round_row = db.get_round(int(session["id"]), current_round_no)
-    if not round_row:
-        render_round_completed(db, session, current_round_no)
-        return
-    render_active_round(db, session, round_row)
-
-
-def render_round_completed(db: ExamDB, session: Dict[str, Any], current_round_no: int) -> None:
-    session_id = int(session["id"])
-    st.button("All sessions", icon=":material/arrow_back:", on_click=close_session, type="tertiary")
-    prev_round_no = current_round_no - 1
-    prev_round = db.get_round(session_id, prev_round_no) if prev_round_no > 0 else None
-    if not prev_round:
-        st.info("No round created yet." if prev_round_no <= 0 else "Session complete. Start a new one or view history.")
-        return
-
-    prev_questions = db.get_round_questions(int(prev_round["id"]))
-    failed_qcodes = db.get_round_wrong_qcodes(int(prev_round["id"]))
-    correct_count = len(prev_questions) - len(failed_qcodes)
-    pct = round(100 * correct_count / len(prev_questions)) if prev_questions else 0
-
-    st.markdown(f"### Round {prev_round_no} completed")
-    c = st.columns(3)
-    c[0].metric("Score", f"{correct_count}/{len(prev_questions)}")
-    c[1].metric("Percent", f"{pct}%")
-    c[2].metric("Wrong", len(failed_qcodes))
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if failed_qcodes:
-            if st.button(f"Practice wrong only ({len(failed_qcodes)})", type="primary", width="stretch"):
-                db.create_round(session_id, current_round_no, failed_qcodes, round_type="wrong-only")
-                st.rerun()
+    st.markdown("##### Sessions")
+    ordered = [s for s in sessions if open_round_of(s["rounds"])] + [s for s in sessions if not open_round_of(s["rounds"])]
+    for i, s in enumerate(ordered):
+        latest = s["latest"]
+        open_round = open_round_of(s["rounds"])
+        done_cls = " done" if s["status"] == "completed" else ""
+        state = "Done" if s["status"] == "completed" else "In progress"
+        score = f"latest {score_text(latest)} · best {s['best_pct']}%" if latest else "no rounds"
+        if open_round:
+            body = progress_bar_html(stats_from_summary(open_round), open_round["total"]) + chips_html(
+                stats_from_summary(open_round), open_round["total"])
+            where = f"Round {open_round['round_number']} open"
         else:
-            st.success("All correct!")
-    with col2:
-        if st.button("Retry all questions", width="stretch"):
-            db.create_round(session_id, current_round_no, db.get_question_codes(), round_type="all")
-            st.rerun()
+            body = "<div class='meta'>No round open, choose how to continue.</div>" if s["status"] != "completed" else ""
+            where = "all rounds finished"
+        hero = " hero" if i == 0 and open_round else ""
+        st.markdown(
+            f"<div class='card{hero}'><div class='title'><a class='plain' href='{href(session=s['id'])}' target='_self'>"
+            f"#{s['id']} {html.escape(s['name'])}</a><span class='pill{done_cls}'>{state}</span></div>"
+            f"<div class='meta'>{s['created_at'][:10]} · {len(s['rounds'])} round(s) · {where} · {score}</div>{body}</div>",
+            unsafe_allow_html=True,
+        )
+        c1, c2 = st.columns(2)
+        if open_round:
+            c1.button("Continue", key=f"home_continue_{s['id']}", on_click=nav_to,
+                      kwargs={"session": s["id"], "round": open_round["round_number"]},
+                      width="stretch", type="primary" if i == 0 else "secondary")
+        c2.button("All rounds", key=f"home_open_{s['id']}", on_click=nav_to, kwargs={"session": s["id"]},
+                  width="stretch")
+
+
+# ---------------------------------------------------------------- session: all rounds
+
+def render_round_actions(db: ExamDB, session_id: int, r: Dict[str, Any], key: str) -> None:
+    """Retry buttons for one finished round. A retry becomes a new round at the end of the session."""
+    wrong_n = r["total"] - r["correct"]
+    c1, c2 = st.columns(2)
+    if wrong_n > 0 and c1.button(f"Retry wrong only ({wrong_n})", key=f"{key}_wrong", width="stretch", type="primary"):
+        start_retry(db, session_id, db.get_round_wrong_qcodes(int(r["round_id"])), "wrong-only")
+    if c2.button(f"Retry all ({r['total']})", key=f"{key}_all", width="stretch"):
+        start_retry(db, session_id, db.get_round_qcodes(int(r["round_id"])), "retry-all")
+
+
+def render_session_page(db: ExamDB, session: Dict[str, Any]) -> None:
+    sid = int(session["id"])
+    st.markdown(breadcrumb_html(session), unsafe_allow_html=True)
+    rounds = sorted(db.get_round_summaries(session_id=sid), key=lambda r: r["round_number"], reverse=True)
+    open_round = open_round_of(rounds)
+    state = "Done" if session["status"] == "completed" else "In progress"
+    st.markdown(f"### #{sid} {html.escape(session['name'])}", unsafe_allow_html=True)
+    st.caption(f"{state} · started {session['created_at'][:10]} · {len(rounds)} round(s)")
+
+    if not rounds:
+        st.info("This session has no rounds yet.")
+    else:
+        done = [r for r in rounds if r["status"] == "completed"]
+        m = st.columns(3)
+        m[0].metric("Rounds done", f"{len(done)} / {len(rounds)}")
+        m[1].metric("Latest", f"{rounds[0]['pct']}%")
+        m[2].metric("Best", f"{max(r['pct'] for r in rounds)}%")
+
+    if open_round:
+        st.button(f"Continue round {open_round['round_number']}", key="session_continue", type="primary", width="stretch",
+                  on_click=nav_to, kwargs={"session": sid, "round": open_round["round_number"]})
+    if st.button("New round with all questions", key="session_new_all", width="stretch"):
+        start_retry(db, sid, db.get_cached_question_codes(), "all")
+
+    for r in rounds:
+        is_open = r["status"] != "completed"
+        rtype = ROUND_TYPE_LABELS.get(r["round_type"], r["round_type"])
+        pill = "<span class='pill'>Open</span>" if is_open else "<span class='pill done'>Done</span>"
+        link = href(session=sid, round=r["round_number"])
+        if is_open:
+            detail = f"{r['answered']}/{r['total']} answered · {score_text(r)} so far"
+            body = progress_bar_html(stats_from_summary(r), r["total"])
+        else:
+            detail = f"score {score_text(r)}"
+            body = progress_bar_html({"correct": r["correct"], "wrong": r["total"] - r["correct"]}, r["total"])
+        st.markdown(
+            f"<div class='card{' hero' if is_open else ''}'><div class='title'>"
+            f"<a class='plain' href='{link}' target='_self'>Round {r['round_number']}</a>{pill}</div>"
+            f"<div class='meta'>{html.escape(str(rtype))} · {r['created_at'][:10]} · {detail}</div>{body}</div>",
+            unsafe_allow_html=True,
+        )
+        key = f"sess_r{r['round_id']}"
+        st.button("Continue" if is_open else "Open results", key=f"{key}_open", on_click=nav_to,
+                  kwargs={"session": sid, "round": r["round_number"]}, width="stretch")
+        if not is_open:
+            render_round_actions(db, sid, r, key)
+
+
+# ---------------------------------------------------------------- round: results of a finished round
+
+def _plain_question_text(q: Dict[str, Any]) -> str:
+    text = q.get("question_markdown") or q.get("question_text") or ""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\bHide Answer\b|\bAnswer:\s*", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
+    sid = int(session["id"])
+    rid = int(round_row["id"])
+    st.markdown(breadcrumb_html(session, int(round_row["round_number"])), unsafe_allow_html=True)
+    rounds = sorted(db.get_round_summaries(session_id=sid), key=lambda r: r["round_number"])
+    r = next(x for x in rounds if int(x["round_id"]) == rid)
+    rtype = ROUND_TYPE_LABELS.get(r["round_type"], r["round_type"])
+
+    st.markdown(f"### Round {r['round_number']} completed")
+    st.caption(f"#{sid} {session['name']} · {rtype} · {r['created_at'][:10]}")
+    m = st.columns(3)
+    m[0].metric("Score", f"{r['correct']}/{r['total']}")
+    m[1].metric("Percent", f"{r['pct']}%")
+    m[2].metric("Wrong", r["total"] - r["correct"])
+    if r["total"] - r["correct"] == 0:
+        st.success("All correct!")
+    render_round_actions(db, sid, r, f"res_r{rid}")
+
+    links = "".join(
+        f"<a class='{'cur' if int(x['round_id']) == rid else ''}' href='{href(session=sid, round=x['round_number'])}' target='_self'>"
+        f"Round {x['round_number']}<br><small>{x['correct']}/{x['total']} · {x['pct']}%</small></a>"
+        for x in rounds
+    )
+    st.markdown("##### Rounds in this session")
+    st.markdown(f"<div class='rlinks'>{links}</div>", unsafe_allow_html=True)
+
+    st.markdown("##### Results per question")
+    questions = db.get_round_questions(rid)
+    answers = db.get_round_answers(rid)
+    wrong = set(db.get_round_wrong_qcodes(rid))
+    default = "Wrong" if wrong else "All"
+    shown = st.segmented_control("Show", ["All", "Wrong", "Correct"], default=default, key=f"res_filter_{rid}",
+                                 label_visibility="collapsed") or "All"
+    for i, q in enumerate(questions, 1):
+        state = "wrong" if q["qcode"] in wrong else "correct"
+        if shown == "Wrong" and state != "wrong" or shown == "Correct" and state != "correct":
+            continue
+        topic = q.get("topic") or ""
+        label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
+        with st.expander(label):
+            st.markdown(_plain_question_text(q))
+            a = answers.get(q["qcode"], {})
+            if a.get("feedback"):
+                details = check_details_html(a["feedback"])
+                st.markdown(details, unsafe_allow_html=True) if details else st.markdown(a["feedback"])
+            elif not any(_filled(v) for v in (a.get("answer") or {}).values()):
+                st.caption("Not answered.")
+
+
+# ---------------------------------------------------------------- round: practice
+
+def render_round_page(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
+    if round_row.get("status") == "completed":
+        render_round_results(db, session, round_row)
+    else:
+        render_active_round(db, session, round_row)
 
 
 def check_details_html(feedback: str) -> str:
@@ -866,37 +933,29 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
 
     if st.session_state.get("_idx_round_id") != round_id:
         st.session_state["_idx_round_id"] = round_id
-        # Resume at the first open question instead of question 1.
-        first_open = next((i for i, qc in enumerate(qcodes) if answer_state(answers.get(qc, {})) == "open"), 0)
-        st.session_state["question_idx"] = first_open
+        # A link with &q=<position> opens that question, otherwise resume at the first open question.
+        q_param = _int_param("q")
+        if q_param is not None and 1 <= q_param <= n:
+            st.session_state["question_idx"] = q_param - 1
+        else:
+            first_open = next((i for i, qc in enumerate(qcodes) if answer_state(answers.get(qc, {})) == "open"), 0)
+            st.session_state["question_idx"] = first_open
 
     idx = min(max(int(st.session_state.get("question_idx", 0)), 0), n - 1)
     st.session_state["question_idx"] = idx
     q = db.get_question(qcodes[idx])
     existing_answer = answers.get(q["qcode"], {})
 
-    # Keep the address bar on this round and position, so refresh, back and shared links land here.
-    want_qp = {"ronde": str(round_id), "q": str(idx + 1)}
-    if dict(st.query_params) != want_qp:
-        st.query_params.from_dict(want_qp)
-    # Streamlit does not rerun on the browser's back button, so reload the page to apply the URL it went back to.
-    components.html(
-        "<script>const w=window.parent;if(!w.__examPop){w.__examPop=true;"
-        "w.addEventListener('popstate',()=>w.location.reload());}</script>",
-        height=0,
-    )
+    st.session_state["_url_q"] = idx + 1
 
     # Header
-    head_l, head_r = st.columns([3, 2], vertical_alignment="center")
-    with head_l:
-        st.button("All sessions", icon=":material/arrow_back:", on_click=close_session, type="tertiary")
+    st.markdown(breadcrumb_html(session, int(round_row["round_number"])), unsafe_allow_html=True)
     rtype = ROUND_TYPE_LABELS.get(round_row.get("round_type") or "", "")
-    with head_r:
-        st.markdown(
-            f"<div style='text-align:right;font-size:.82rem;opacity:.75'>#{session['id']} {html.escape(session['name'])}"
-            f"<br>Round {round_row['round_number']}{' · ' + rtype if rtype else ''}</div>",
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        f"<div style='font-size:.82rem;opacity:.75;margin-bottom:.3rem'>#{session['id']} {html.escape(session['name'])}"
+        f"{' · ' + rtype if rtype else ''}</div>",
+        unsafe_allow_html=True,
+    )
 
     stats = db.get_round_stats(round_id, qcodes)
     st.markdown(progress_bar_html(stats, n) + chips_html(stats, n), unsafe_allow_html=True)
@@ -913,9 +972,9 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
         wanted = {"All": None, "Open": {"open"}, "Wrong": {"wrong"}, "Answered": {"answered", "correct", "wrong"}}[nav_filter or "All"]
         visible = [i for i, qc in enumerate(qcodes) if wanted is None or answer_state(answers.get(qc, {})) in wanted]
         # One markdown block with links instead of hundreds of Streamlit buttons: a link is a URL
-        # (?ronde=<id>&q=<position>), so it can be opened, refreshed and shared.
+        # (?session=<id>&round=<number>&q=<position>), so it can be opened, refreshed and shared.
         links = "".join(
-            f"<a class='{'cur' if i == idx else ''}' href='?ronde={round_id}&q={i + 1}'>"
+            f"<a class='{'cur' if i == idx else ''}' href='{href(session=session['id'], round=round_row['round_number'], q=i + 1)}' target='_self'>"
             f"{STATE_ICON[answer_state(answers.get(qcodes[i], {}))]} {i + 1}</a>"
             for i in visible
         )
@@ -1021,34 +1080,25 @@ def _main() -> None:
         st.error(msg)
         st.stop()
 
-    apply_url_once(db)
-
-    from datetime import date
+    session, round_row = resolve_route(db)
     st.session_state["_today"] = date.today().isoformat()
-    st.session_state.setdefault("active_session_id", None)
-    st.session_state.setdefault("page", "Practice")
-    if st.session_state.get("_goto_page"):
-        st.session_state["page"] = st.session_state.pop("_goto_page")
+    st.session_state["_url_q"] = None
 
-    in_session = st.session_state.get("page") == "Practice" and st.session_state.get("active_session_id")
-    if not in_session:
-        st.markdown(
-            f"<div class='topbar'><div class='brand'><div class='logo'>✓</div>Exam Trainer</div>"
-            f"<span class='exam-badge'>{exam_slug.upper()}</span></div>",
-            unsafe_allow_html=True,
-        )
-        st.segmented_control("Page", ["Practice", "Dashboard", "History"], key="page", label_visibility="collapsed")
+    # Streamlit does not rerun on the browser's back button, so reload the page to apply the URL it went back to.
+    components.html(
+        "<script>const w=window.parent;if(!w.__examPop){w.__examPop=true;"
+        "w.addEventListener('popstate',()=>w.location.reload());}</script>",
+        height=0,
+    )
 
-    if not in_session and len(st.query_params):
-        st.query_params.clear()
-
-    page = st.session_state.get("page") or "Practice"
-    if page == "Dashboard":
-        render_dashboard(db)
-    elif page == "History":
-        render_history(db)
+    if session and round_row:
+        render_round_page(db, session, round_row)
+    elif session:
+        render_session_page(db, session)
     else:
-        render_practice(db, exam_slug, source_ref)
+        render_home(db, exam_slug, source_ref)
+
+    sync_url(session, round_row, st.session_state.get("_url_q"))
 
 
 if __name__ == "__main__":

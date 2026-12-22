@@ -9,7 +9,7 @@ import random
 import re
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def utc_now() -> str:
@@ -448,6 +448,40 @@ class ExamDB:
 
             return round_id
 
+    def create_retry_round(
+        self, session_id: int, qcodes: List[str], round_type: str
+    ) -> Tuple[int, int]:
+        """Add a new round at the end of a session (also when the retried round is an older one).
+
+        The new round gets the next round number, becomes the session's current round and reopens a session
+        that was completed. An untouched round with the same questions that was just created is reused, so a
+        double click does not create two rounds. Returns (round_id, round_number).
+        """
+        wanted = sorted(set(qcodes))
+        with self._connect() as conn:
+            last = conn.execute(
+                "SELECT id, round_number, status FROM rounds WHERE session_id = ? ORDER BY round_number DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            sess = conn.execute("SELECT current_round FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if last and last["status"] == "in_progress" and self.get_round_qcodes_set(int(last["id"])) == wanted:
+            with self._connect() as conn:
+                touched = conn.execute("SELECT COUNT(*) AS c FROM answers WHERE round_id = ?", (last["id"],)).fetchone()["c"]
+            if not touched:
+                return int(last["id"]), int(last["round_number"])
+        next_no = max(int(last["round_number"]) + 1 if last else 1, int(sess["current_round"]) if sess else 1)
+        round_id = self.create_round(session_id, next_no, qcodes, round_type=round_type)
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET current_round = ?, status = 'in_progress', completed_at = NULL, updated_at = ? WHERE id = ?",
+                (next_no, now, session_id),
+            )
+        return round_id, next_no
+
+    def get_round_qcodes_set(self, round_id: int) -> List[str]:
+        return sorted(set(self.get_round_qcodes(round_id)))
+
     def get_round(self, session_id: int, round_number: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(
@@ -545,8 +579,12 @@ class ExamDB:
             return None
         return self.get_round_wrong_qcodes(int(row["id"]))
 
-    def get_round_summaries(self, completed_only: bool = False, with_wrong_only: bool = False) -> List[Dict[str, Any]]:
+    def get_round_summaries(
+        self, completed_only: bool = False, with_wrong_only: bool = False, session_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
         """One row per round with score, answered count and round type, newest first."""
+        where = "WHERE r.session_id = ?" if session_id is not None else ""
+        params: Tuple[Any, ...] = (int(session_id),) if session_id is not None else ()
         with self._connect() as conn:
             total_questions = conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"]
             rows = conn.execute(
@@ -561,10 +599,15 @@ class ExamDB:
                          WHERE a.round_id = r.id AND a.is_checked = 1 AND a.is_correct = 0) AS wrong
                 FROM rounds r
                 JOIN sessions s ON s.id = r.session_id
+                """ + where + """
                 ORDER BY r.id DESC
-                """
+                """,
+                params,
             ).fetchall()
-            answer_rows = conn.execute("SELECT round_id, answer_json FROM answers").fetchall()
+            answer_rows = conn.execute(
+                "SELECT a.round_id, a.answer_json FROM answers a JOIN rounds r ON r.id = a.round_id " + where,
+                params,
+            ).fetchall()
         answered_by_round: Dict[int, int] = {}
         for ar in answer_rows:
             try:
