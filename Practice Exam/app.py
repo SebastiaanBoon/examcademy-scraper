@@ -439,23 +439,7 @@ def stats_from_summary(r: Dict[str, Any]) -> Dict[str, int]:
 
 # ---------------------------------------------------------------- question rendering
 
-def render_question_display(question: Dict[str, Any], idx: int, n: int, state: str) -> None:
-    topic = question.get("topic", "")
-    label = {"open": "Open", "answered": "Answered", "correct": "Correct", "wrong": "Wrong"}[state]
-    st.markdown(
-        f"<div class='qhead'><span class='qnum'>Question {idx + 1}<span style='opacity:.5;font-weight:500'> / {n}</span></span>"
-        f"<span class='qstate {state}'>{label}</span>"
-        f"<span class='qtopic'>{html.escape(str(question.get('question_number') or question.get('qcode', '')))}"
-        f"{' · ' + html.escape(topic) if topic else ''}</span></div>",
-        unsafe_allow_html=True,
-    )
-
-    if question.get("case_study"):
-        with st.expander("Case study", icon=":material/description:", expanded=False):
-            st.markdown(question["case_study"], unsafe_allow_html=True)
-    elif question.get("case_missing"):
-        st.caption("Case study not available in the source")
-
+def render_question_text(question: Dict[str, Any]) -> None:
     if question.get("question_html"):
         # Drop the hidden answer block completely, otherwise the answer letter shows up under the question.
         clean_html = re.sub(r'<div class="answer-reveal".*', "", question["question_html"], flags=re.DOTALL)
@@ -476,6 +460,26 @@ def render_question_display(question: Dict[str, Any], idx: int, n: int, state: s
         for line in question.get("question_text", "").split("\n"):
             if line.strip():
                 st.markdown(line)
+
+
+def render_question_display(question: Dict[str, Any], idx: int, n: int, state: str) -> None:
+    topic = question.get("topic", "")
+    label = {"open": "Open", "answered": "Answered", "correct": "Correct", "wrong": "Wrong"}[state]
+    st.markdown(
+        f"<div class='qhead'><span class='qnum'>Question {idx + 1}<span style='opacity:.5;font-weight:500'> / {n}</span></span>"
+        f"<span class='qstate {state}'>{label}</span>"
+        f"<span class='qtopic'>{html.escape(str(question.get('question_number') or question.get('qcode', '')))}"
+        f"{' · ' + html.escape(topic) if topic else ''}</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    if question.get("case_study"):
+        with st.expander("Case study", icon=":material/description:", expanded=False):
+            st.markdown(question["case_study"], unsafe_allow_html=True)
+    elif question.get("case_missing"):
+        st.caption("Case study not available in the source")
+
+    render_question_text(question)
 
     question_images = question.get("images_question") or []
     options = question.get("options") or []
@@ -837,13 +841,6 @@ def render_session_page(db: ExamDB, session: Dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------- round: results of a finished round
 
-def _plain_question_text(q: Dict[str, Any]) -> str:
-    text = q.get("question_markdown") or q.get("question_text") or ""
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\bHide Answer\b|\bAnswer:\s*", "", text, flags=re.IGNORECASE)
-    return text.strip()
-
-
 def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
     sid = int(session["id"])
     rid = int(round_row["id"])
@@ -884,7 +881,10 @@ def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[st
         topic = q.get("topic") or ""
         label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
         with st.expander(label):
-            st.markdown(_plain_question_text(q))
+            render_question_text(q)
+            texts = [(o["key"], str(o["text"])) for o in q.get("options") or []]
+            if texts and not any(t.strip().startswith("![") for _, t in texts):
+                st.markdown("\n".join(f"- **{key}.** {t}" for key, t in texts))
             a = answers.get(q["qcode"], {})
             if a.get("feedback"):
                 details = check_details_html(a["feedback"])
