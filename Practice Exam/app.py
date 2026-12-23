@@ -429,7 +429,7 @@ def start_retry(db: ExamDB, session_id: int, qcodes: List[str], round_type: str)
 
 
 def stats_from_summary(r: Dict[str, Any]) -> Dict[str, int]:
-    return {"filled": r["answered"], "correct": r["correct"], "wrong": r["wrong"]}
+    return {"filled": r["answered"], "correct": r["correct"], "wrong": r["wrong"], "open": r["total"] - r["answered"]}
 
 
 # ---------------------------------------------------------------- question rendering
