@@ -755,7 +755,7 @@ class ExamDB:
                 open_count += 1
                 continue
             payload = a.get("answer") or {}
-            has_value = any(bool(v) for v in payload.values())
+            has_value = self._payload_filled(payload)
             if has_value:
                 filled += 1
             else:
