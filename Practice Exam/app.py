@@ -736,7 +736,7 @@ def render_home(db: ExamDB, exam_slug: str, source_ref: str) -> None:
         open_round = open_round_of(s["rounds"])
         done_cls = " done" if s["status"] == "completed" else ""
         state = "Done" if s["status"] == "completed" else "In progress"
-        score = f"latest {score_text(latest)} · best {s['best_pct']}%" if latest else "no rounds"
+        score = f"latest {score_text(latest)} · best {s['best_pct']}%" if latest else "no finished round"
         if open_round:
             body = progress_bar_html(stats_from_summary(open_round), open_round["total"]) + chips_html(
                 stats_from_summary(open_round), open_round["total"])
@@ -787,8 +787,8 @@ def render_session_page(db: ExamDB, session: Dict[str, Any]) -> None:
         done = [r for r in rounds if r["status"] == "completed"]
         m = st.columns(3)
         m[0].metric("Rounds done", f"{len(done)} / {len(rounds)}")
-        m[1].metric("Latest", f"{rounds[0]['pct']}%")
-        m[2].metric("Best", f"{max(r['pct'] for r in rounds)}%")
+        m[1].metric("Latest", f"{done[0]['pct']}%" if done else "-")
+        m[2].metric("Best", f"{max(r['pct'] for r in done)}%" if done else "-")
 
     if open_round:
         st.button(f"Continue round {open_round['round_number']}", key="session_continue", type="primary", width="stretch",

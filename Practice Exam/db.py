@@ -655,8 +655,10 @@ class ExamDB:
         out: List[Dict[str, Any]] = []
         for s in self.list_sessions():
             srounds = [r for r in rounds if r["session_id"] == s["id"]]
-            latest = max(srounds, key=lambda r: r["round_number"]) if srounds else None
-            best = max((r["pct"] for r in srounds), default=0)
+            # An open round only has a partial score, so latest and best look at finished rounds.
+            done = [r for r in srounds if r["status"] == "completed"]
+            latest = max(done, key=lambda r: r["round_number"]) if done else None
+            best = max((r["pct"] for r in done), default=0)
             out.append(
                 {
                     **s,
