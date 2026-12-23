@@ -1,3 +1,5 @@
 streamlit==1.57.0
+# starlette 1.8 and newer make streamlit 1.57 answer 500 on /favicon.png and log an exception on every page load.
+starlette<1.8
 beautifulsoup4>=4.12.0
 lxml>=5.0.0
