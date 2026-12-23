@@ -678,34 +678,52 @@ class ExamDB:
         is_correct: Optional[bool] = None,
         feedback: Optional[str] = None,
     ) -> None:
+        with self._connect() as conn:
+            self._write_answer(conn, round_id, qcode, answer_payload, is_checked, is_correct, feedback)
+
+    def upsert_answers(self, round_id: int, rows: List[Dict[str, Any]]) -> None:
+        """Store many answers in one transaction, so the database is copied to persistent storage only once."""
+        with self._connect() as conn:
+            for row in rows:
+                self._write_answer(conn, round_id, **row)
+
+    @staticmethod
+    def _write_answer(
+        conn: sqlite3.Connection,
+        round_id: int,
+        qcode: str,
+        answer_payload: Dict[str, Any],
+        is_checked: bool = False,
+        is_correct: Optional[bool] = None,
+        feedback: Optional[str] = None,
+    ) -> None:
         now = utc_now()
         checked_at = now if is_checked else None
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO answers (
-                    round_id, qcode, answer_json, is_checked,
-                    is_correct, feedback, checked_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(round_id, qcode) DO UPDATE SET
-                    answer_json = excluded.answer_json,
-                    is_checked = excluded.is_checked,
-                    is_correct = excluded.is_correct,
-                    feedback = excluded.feedback,
-                    checked_at = excluded.checked_at,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    round_id,
-                    qcode,
-                    json.dumps(answer_payload, ensure_ascii=True),
-                    1 if is_checked else 0,
-                    None if is_correct is None else (1 if is_correct else 0),
-                    feedback,
-                    checked_at,
-                    now,
-                ),
-            )
+        conn.execute(
+            """
+            INSERT INTO answers (
+                round_id, qcode, answer_json, is_checked,
+                is_correct, feedback, checked_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(round_id, qcode) DO UPDATE SET
+                answer_json = excluded.answer_json,
+                is_checked = excluded.is_checked,
+                is_correct = excluded.is_correct,
+                feedback = excluded.feedback,
+                checked_at = excluded.checked_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                round_id,
+                qcode,
+                json.dumps(answer_payload, ensure_ascii=True),
+                1 if is_checked else 0,
+                None if is_correct is None else (1 if is_correct else 0),
+                feedback,
+                checked_at,
+                now,
+            ),
+        )
 
     def get_answer(self, round_id: int, qcode: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

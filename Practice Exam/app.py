@@ -609,6 +609,7 @@ def submit_and_check_round(
     total = len(round_questions)
     correct_count = 0
     failed_qcodes: List[str] = []
+    checked: List[Dict[str, Any]] = []
 
     for q in round_questions:
         qcode = q["qcode"]
@@ -619,11 +620,12 @@ def submit_and_check_round(
             correct_count += 1
         else:
             failed_qcodes.append(qcode)
-        db.upsert_answer(
-            round_id=round_id, qcode=qcode, answer_payload=current.get("answer") or {},
-            is_checked=True, is_correct=is_correct, feedback=result.get("feedback", ""),
-        )
+        checked.append({
+            "qcode": qcode, "answer_payload": current.get("answer") or {},
+            "is_checked": True, "is_correct": is_correct, "feedback": result.get("feedback", ""),
+        })
 
+    db.upsert_answers(round_id, checked)
     db.complete_round(round_id)
 
     # current_round moves when a round is actually created (create_retry_round), otherwise numbers get skipped.
