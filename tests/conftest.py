@@ -12,7 +12,7 @@ def make_question(qcode, **over):
     q = {
         "qcode": qcode, "question_number": int(qcode[1:]), "topic": "t", "qtype": "MC", "select_count": 1,
         "question_text": f"Question {qcode}", "question_markdown": f"Question {qcode}", "question_html": "",
-        "options": [{"label": "A", "text": "yes"}, {"label": "B", "text": "no"}],
+        "options": [{"key": "A", "text": "yes"}, {"key": "B", "text": "no"}],
         "correct_answer": {"value": "A"}, "explanation": "because", "images_question": [], "images_answer": [],
         "statements": [], "dropdown_groups": {}, "available_values": [],
     }

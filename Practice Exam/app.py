@@ -960,7 +960,10 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
     q = db.get_question(qcodes[idx])
     existing_answer = answers.get(q["qcode"], {})
 
-    st.session_state["_url_q"] = idx + 1
+    # Every URL change is a history entry. Adding q right after opening a round made the back button
+    # return to the same question forever, so q is only added from the next interaction on.
+    just_opened = st.session_state.get("_entered_route") and "q" not in st.query_params
+    st.session_state["_url_q"] = None if just_opened else idx + 1
 
     # Header
     st.markdown(breadcrumb_html(session, int(round_row["round_number"])), unsafe_allow_html=True)
@@ -1095,6 +1098,9 @@ def _main() -> None:
         st.stop()
 
     session, round_row = resolve_route(db)
+    route = (session and session["id"], round_row and round_row["id"])
+    st.session_state["_entered_route"] = st.session_state.get("_shown_route") != route
+    st.session_state["_shown_route"] = route
     st.session_state["_today"] = date.today().isoformat()
     st.session_state["_url_q"] = None
 
