@@ -300,7 +300,12 @@ button[kind="primary"]:disabled {opacity:.4;}
 .st-key-answers [role="radiogroup"] label:has(input:checked) > div:first-child {background-color: var(--accent) !important; border-color: var(--accent) !important;}
 div[data-testid="stMetric"] {border:1px solid var(--line); border-radius:14px; padding:.7rem 1rem;}
 
+/* A phone is too narrow for long dropdown values: wrap the options and repeat the chosen value in full. */
+.st-key-answers .stElementContainer:has(.picked-full) {display:none;}
 @media (max-width: 640px) {
+  .st-key-answers .stElementContainer:has(.picked-full) {display:block;}
+  .picked-full {font-size:.85rem; line-height:1.35; color:var(--muted); overflow-wrap:anywhere; margin:-.5rem 0 .35rem;}
+  [data-testid="stSelectboxVirtualDropdown"] [role="option"] * {white-space:normal !important; font-size:.75rem; line-height:1.1;}
   .block-container {padding-left:.8rem; padding-right:.8rem; padding-top:.8rem;}
   .st-key-qcard {padding:.85rem .9rem;}
   .st-key-actionbar [data-testid="stHorizontalBlock"] {flex-wrap:nowrap !important; gap:.4rem;}
@@ -480,6 +485,12 @@ def render_question_display(question: Dict[str, Any], idx: int, n: int, state: s
         show_image(img_path, width="stretch")
 
 
+def show_full_choice(value: Optional[str]) -> None:
+    """The closed dropdown cuts long values off, so repeat them below it (visible on narrow screens only)."""
+    if value and len(value) > 30:
+        st.markdown(f"<div class='picked-full'>{html.escape(value)}</div>", unsafe_allow_html=True)
+
+
 def render_answer_editor(
     question: Dict[str, Any], existing_answer: Dict[str, Any], key_prefix: str, shuffle_seed: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -517,6 +528,7 @@ def render_answer_editor(
                 placeholder="Choose...",
                 key=f"{key_prefix}_dd2_{idx}",
             )
+            show_full_choice(chosen)
             out.setdefault("item_answers", {})[label] = chosen or ""
 
     elif available_values and question.get("correct_answer", {}).get("mode") == "items":
@@ -532,6 +544,7 @@ def render_answer_editor(
                 placeholder="Choose...",
                 key=f"{key_prefix}_blank2_{idx}",
             )
+            show_full_choice(chosen)
             out.setdefault("item_answers", {})[label] = chosen or ""
 
     elif statements:
