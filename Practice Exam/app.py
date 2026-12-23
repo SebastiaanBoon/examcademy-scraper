@@ -102,6 +102,14 @@ def _image_data_uri(resolved: str) -> str:
 
 
 def show_image(path_value: str, **kwargs: Any) -> None:
+    url = str(path_value)
+    if url.startswith(("http://", "https://")):
+        # A few questions still point at the source site instead of a downloaded file.
+        st.markdown(
+            f"<img src='{html.escape(url)}' alt='' style='max-width:100%;height:auto;display:block;margin:.4rem 0'>",
+            unsafe_allow_html=True,
+        )
+        return
     with timed("show_image.resolve"):
         resolved = resolve_image(path_value)
     if resolved:
