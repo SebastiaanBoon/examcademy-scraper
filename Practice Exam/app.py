@@ -626,13 +626,13 @@ def submit_and_check_round(
 
     db.complete_round(round_id)
 
+    # current_round moves when a round is actually created (create_retry_round), otherwise numbers get skipped.
+    session_id = int(session["id"])
     if failed_qcodes:
-        next_round = int(session["current_round"]) + 1
         if session["retry_mode"] == "auto":
-            db.create_round(int(session["id"]), next_round, failed_qcodes, round_type="retry")
-        db.update_session_round(int(session["id"]), next_round)
-    else:
-        db.complete_session(int(session["id"]))
+            db.create_retry_round(session_id, failed_qcodes, "retry")
+    elif all(r["status"] == "completed" for r in db.list_rounds(session_id)):
+        db.complete_session(session_id)
 
     return correct_count, total, failed_qcodes
 
