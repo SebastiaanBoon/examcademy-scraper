@@ -10,13 +10,13 @@ def test_results_show_each_option_on_its_own_line(exam):
     sid = exam.create_session("s", "x")
     rid = exam.create_round(sid, 1, ["Q9"])
     app.submit_and_check_round(exam, exam.get_session(sid), {"id": rid}, exam.get_round_questions(rid))
-    texts = [m.value for m in run_app(session=sid, round=1).markdown]
+    texts = [m.value for m in run_app([f"res_{rid}_Q9"], session=sid, round=1).markdown]
     assert "- **A.** yes\n- **B.** no" in texts
     assert "<p>Pick one</p>" in texts
     assert not any("A yes B no" in t for t in texts)
 
 
-def _results(exam, question, answer=None):
+def _results(exam, question, answer=None, opened=True):
     exam.upsert_questions([question])
     sid = exam.create_session("s", "x")
     rid = exam.create_round(sid, 1, [question["qcode"]])
@@ -24,7 +24,7 @@ def _results(exam, question, answer=None):
         exam.upsert_answer(round_id=rid, qcode=question["qcode"], answer_payload=answer,
                            is_checked=False, is_correct=None, feedback="")
     app.submit_and_check_round(exam, exam.get_session(sid), {"id": rid}, exam.get_round_questions(rid))
-    at = run_app(session=sid, round=1)
+    at = run_app([f"res_{rid}_{question['qcode']}"] if opened else [], session=sid, round=1)
     assert not at.exception
     return "\n".join(m.value for m in at.markdown)
 
@@ -51,3 +51,34 @@ def test_results_show_the_correct_answer_of_an_open_question(exam):
     items = {"mode": "items", "items": [{"label": "Box 1", "value": "Blob"}]}
     hotspot = _results(exam, make_question("Q9", qtype="HOTSPOT", options=[], correct_answer=items))
     assert "Correct answer</span><span class='v'>Blob<" in hotspot
+
+
+def test_results_show_all_choices_of_a_dropdown_question(exam):
+    items = {"mode": "items", "items": [{"label": "Storage", "value": "Blob"}]}
+    q = make_question("Q9", qtype="HOTSPOT", options=[], correct_answer=items,
+                      dropdown_groups={"Storage": ["Blob", "Files", "Queue"]})
+    text = _results(exam, q, {"item_answers": {"Storage": "Files"}})
+    assert "cd-opt right'>Blob<" in text
+    assert "cd-opt wrong'>Files<" in text
+    assert "cd-opt'>Queue<" in text
+
+
+def test_results_show_all_values_of_a_drag_and_drop_question(exam):
+    items = {"mode": "items", "items": [{"label": "Box 1", "value": "Blob"}]}
+    q = make_question("Q9", qtype="DRAGDROP", options=[], correct_answer=items, available_values=["Blob", "Files"])
+    text = _results(exam, q)
+    assert "cd-opt'>Blob<" in text and "cd-opt'>Files<" in text
+
+
+def test_closed_results_do_not_send_their_content(exam):
+    text = _results(exam, make_question("Q9"), {"selected_option": "A"}, opened=False)
+    assert "because" not in text
+
+
+def test_warm_image_cache_reads_every_image(tmp_path):
+    folder = tmp_path / "brons" / "images"
+    folder.mkdir(parents=True)
+    (folder / "a.png").write_bytes(b"x")
+    app._image_data_uri_cached.cache_clear()
+    app.warm_image_cache(str(tmp_path)).join(10)
+    assert app._image_data_uri_cached.cache_info().currsize == 1

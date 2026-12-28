@@ -10,6 +10,7 @@ import json
 import os
 import random
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -90,7 +91,7 @@ def resolve_image(path_value: str) -> Optional[str]:
     return None
 
 
-@st.cache_data(show_spinner=False, max_entries=128)
+@lru_cache(maxsize=1024)
 def _image_data_uri_cached(resolved: str, mtime: float) -> str:
     """Encoded once per path and modification time, then served from memory."""
     mime = mimetypes.guess_type(resolved)[0] or "image/png"
@@ -99,6 +100,23 @@ def _image_data_uri_cached(resolved: str, mtime: float) -> str:
 
 def _image_data_uri(resolved: str) -> str:
     return _image_data_uri_cached(resolved, os.stat(resolved).st_mtime)
+
+
+@st.cache_resource(show_spinner=False)
+def warm_image_cache(data_root: str) -> threading.Thread:
+    """Read all images from the network share once per process, in the background, so no page waits for it."""
+
+    def load() -> None:
+        for folder in ("brons", "bronze"):
+            for path in sorted((Path(data_root) / folder / "images").glob("*")):
+                try:
+                    _image_data_uri(str(path))
+                except OSError:
+                    continue
+
+    thread = threading.Thread(target=load, name="warm-images", daemon=True)
+    thread.start()
+    return thread
 
 
 def show_image(path_value: str, **kwargs: Any) -> None:
@@ -265,6 +283,11 @@ a.plain:hover {text-decoration:underline !important;}
 .cd-label {font-weight:700; line-height:1.4; overflow-wrap:anywhere;}
 .cd-item.ok .cd-mark {color:var(--ok);} .cd-item.bad .cd-mark {color:var(--bad);}
 .cd-mark {font-weight:800; margin-right:.4rem;}
+.cd-opts {margin:.3rem 0 .4rem; font-size:.92rem; line-height:1.45;}
+.cd-opt {padding-left:1.2rem; position:relative; overflow-wrap:anywhere;}
+.cd-opt::before {content:'•'; position:absolute; left:.25rem; color:var(--muted);}
+.cd-opt.right {color:var(--ok); font-weight:600;} .cd-opt.right::before {content:'✓'; left:0; color:var(--ok);}
+.cd-opt.wrong {color:var(--bad); font-weight:600;} .cd-opt.wrong::before {content:'✕'; left:0; color:var(--bad);}
 .cd-line {display:flex; gap:.5rem; margin-top:.2rem; font-size:.92rem; line-height:1.4;}
 .cd-line .k {flex:0 0 7.2rem; color:var(--muted); font-size:.8rem; font-weight:600; padding-top:.1rem;}
 .cd-line .v {flex:1 1 auto; min-width:0; overflow-wrap:anywhere;}
@@ -881,27 +904,33 @@ def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[st
         state = "wrong" if q["qcode"] in wrong else "correct"
         if shown == "Wrong" and state != "wrong" or shown == "Correct" and state != "correct":
             continue
-        topic = q.get("topic") or ""
-        label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
-        # The images are sent inside the page, so load them only for the questions that are open.
-        box = st.expander(label, key=f"res_{rid}_{q['qcode']}", on_change="rerun")
-        with box:
-            render_question_text(q)
-            texts = [(o["key"], str(o["text"])) for o in q.get("options") or []]
-            if texts and not any(t.strip().startswith("![") for _, t in texts):
-                st.markdown("\n".join(f"- **{key}.** {t}" for key, t in texts))
-            if box.open:
-                render_question_images(q)
-            a = answers.get(q["qcode"], {})
-            payload = a.get("answer") or {}
-            feedback = a.get("feedback") or ""
-            if not any(_filled(v) for v in payload.values()):
-                st.caption("Not answered.")
-                # Nothing was filled in, so the stored feedback does not hold the correct answer.
-                payload = {"item_answers": {}}
-                feedback = evaluate_answer(q, payload).get("feedback", "")
-            render_check_details(q, payload, feedback)
-            render_solution(q, with_images=bool(box.open))
+        render_result_question(rid, i, q, answers.get(q["qcode"], {}), state)
+
+
+@st.fragment
+def render_result_question(rid: int, i: int, q: Dict[str, Any], answer: Dict[str, Any], state: str) -> None:
+    """One question on the results page. Opening it reruns only this fragment, and the content is sent when it opens."""
+    topic = q.get("topic") or ""
+    label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
+    box = st.expander(label, key=f"res_{rid}_{q['qcode']}", on_change="rerun")
+    with box:
+        if not box.open:
+            st.caption("Loading...")  # an expander without content cannot be opened
+            return
+        render_question_text(q)
+        texts = [(o["key"], str(o["text"])) for o in q.get("options") or []]
+        if texts and not any(t.strip().startswith("![") for _, t in texts):
+            st.markdown("\n".join(f"- **{key}.** {t}" for key, t in texts))
+        render_question_images(q)
+        payload = answer.get("answer") or {}
+        feedback = answer.get("feedback") or ""
+        if not any(_filled(v) for v in payload.values()):
+            st.caption("Not answered.")
+            # Nothing was filled in, so the stored feedback does not hold the correct answer.
+            payload = {"item_answers": {}}
+            feedback = evaluate_answer(q, payload).get("feedback", "")
+        render_check_details(q, payload, feedback, with_choices=True)
+        render_solution(q)
 
 
 # ---------------------------------------------------------------- round: practice
@@ -930,8 +959,36 @@ def choice_details_html(question: Dict[str, Any], payload: Dict[str, Any]) -> st
     return details_html([{"ok": you == right, "label": "", "actual": you, "expected": right}])
 
 
-def render_check_details(question: Dict[str, Any], payload: Dict[str, Any], feedback: str) -> None:
-    details = choice_details_html(question, payload) or check_details_html(feedback)
+def _label_key(label: str) -> str:
+    return re.sub(r"\W+", " ", label).strip().lower()
+
+
+def item_choices(question: Dict[str, Any]) -> Dict[str, List[str]]:
+    """The values you could pick per part of a dropdown or yes/no question."""
+    groups = question.get("dropdown_groups") or {}
+    if groups:
+        return {label: [str(c) for c in choices] for label, choices in groups.items()}
+    return {s.replace(" YES / NO", "").strip(): ["Yes", "No"] for s in question.get("statements") or []}
+
+
+def render_choice_list(title: str, choices: List[str]) -> None:
+    rows = "".join(f"<div class='cd-opt'>{html.escape(c)}</div>" for c in choices)
+    st.markdown(f"<div class='cd-opts'><b>{html.escape(title.rstrip(': '))}</b>{rows}</div>", unsafe_allow_html=True)
+
+
+def render_check_details(
+    question: Dict[str, Any], payload: Dict[str, Any], feedback: str, with_choices: bool = False
+) -> None:
+    choices: Dict[str, List[str]] = {}
+    if with_choices:
+        choices = item_choices(question)
+        if not choices and question.get("available_values"):  # one list shared by all parts
+            render_choice_list("Options", [str(v) for v in question["available_values"]])
+        shown = {_label_key(it["label"]) for it in parse_feedback(feedback)}
+        for label, values in choices.items():
+            if _label_key(label) not in shown:
+                render_choice_list(label, values)
+    details = choice_details_html(question, payload) or check_details_html(feedback, choices)
     if details:
         st.markdown(details, unsafe_allow_html=True)
     elif feedback:
@@ -948,8 +1005,17 @@ def render_solution(question: Dict[str, Any], with_images: bool = True) -> None:
             st.markdown(question["explanation"])
 
 
-def check_details_html(feedback: str) -> str:
-    """Turn the stored check feedback into one block per item (label, your answer, correct answer)."""
+def check_details_html(feedback: str, choices: Optional[Dict[str, List[str]]] = None) -> str:
+    """Turn the stored check feedback into one block per item (label, options, your answer, correct answer)."""
+    items = parse_feedback(feedback)
+    by_label = {_label_key(label): values for label, values in (choices or {}).items()}
+    for it in items:
+        it["choices"] = by_label.get(_label_key(it["label"]), [])
+    return details_html(items) if items else ""
+
+
+def parse_feedback(feedback: str) -> List[Dict[str, Any]]:
+    """The items in the stored check feedback, or nothing when the format is unknown."""
     items: List[Dict[str, Any]] = []
     for raw in (feedback or "").splitlines():
         if not raw.strip():
@@ -970,8 +1036,8 @@ def check_details_html(feedback: str) -> str:
         if m:  # multiple choice
             items.append({"ok": False, "label": "", "actual": m.group(2) or "", "expected": m.group(1), "no_actual": m.group(2) is None})
             continue
-        return ""  # unknown format: caller falls back to plain text
-    return details_html(items) if items else ""
+        return []  # unknown format: caller falls back to plain text
+    return items
 
 
 def details_html(items: List[Dict[str, Any]]) -> str:
@@ -988,6 +1054,13 @@ def details_html(items: List[Dict[str, Any]]) -> str:
         if it["label"]:
             head = (f"<div class='cd-label'><span class='cd-mark'>{'✓' if it['ok'] else '✗'}</span>"
                     f"{esc(it['label'].rstrip(': '))}</div>")
+        right = it["actual"] if it["ok"] else it["expected"]
+        opts = "".join(
+            f"<div class='cd-opt{' right' if c == right else ' wrong' if c == it['actual'] else ''}'>{esc(c)}</div>"
+            for c in it.get("choices") or []
+        )
+        if opts:
+            head += f"<div class='cd-opts'>{opts}</div>"
         body = "" if it.get("no_actual") else line("you", "Your answer", you)
         if not it["ok"] and it["expected"]:
             body += line("right", "Correct answer", it["expected"])
@@ -1147,6 +1220,8 @@ def _main() -> None:
     if not ready:
         st.error(msg)
         st.stop()
+
+    warm_image_cache(data_root)
 
     session, round_row = resolve_route(db)
     route = (session and session["id"], round_row and round_row["id"])
