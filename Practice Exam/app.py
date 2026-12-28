@@ -480,7 +480,10 @@ def render_question_display(question: Dict[str, Any], idx: int, n: int, state: s
         st.caption("Case study not available in the source")
 
     render_question_text(question)
+    render_question_images(question)
 
+
+def render_question_images(question: Dict[str, Any]) -> None:
     question_images = question.get("images_question") or []
     options = question.get("options") or []
     n_image_opts = sum(1 for o in options if str(o.get("text", "")).strip().startswith("!["))
@@ -880,20 +883,25 @@ def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[st
             continue
         topic = q.get("topic") or ""
         label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
-        with st.expander(label):
+        # The images are sent inside the page, so load them only for the questions that are open.
+        box = st.expander(label, key=f"res_{rid}_{q['qcode']}", on_change="rerun")
+        with box:
             render_question_text(q)
             texts = [(o["key"], str(o["text"])) for o in q.get("options") or []]
             if texts and not any(t.strip().startswith("![") for _, t in texts):
                 st.markdown("\n".join(f"- **{key}.** {t}" for key, t in texts))
+            if box.open:
+                render_question_images(q)
             a = answers.get(q["qcode"], {})
-            if a.get("feedback"):
-                details = check_details_html(a["feedback"])
-                if details:
-                    st.markdown(details, unsafe_allow_html=True)
-                else:
-                    st.markdown(a["feedback"])
-            elif not any(_filled(v) for v in (a.get("answer") or {}).values()):
+            payload = a.get("answer") or {}
+            feedback = a.get("feedback") or ""
+            if not any(_filled(v) for v in payload.values()):
                 st.caption("Not answered.")
+                # Nothing was filled in, so the stored feedback does not hold the correct answer.
+                payload = {"item_answers": {}}
+                feedback = evaluate_answer(q, payload).get("feedback", "")
+            render_check_details(q, payload, feedback)
+            render_solution(q, with_images=bool(box.open))
 
 
 # ---------------------------------------------------------------- round: practice
@@ -905,9 +913,43 @@ def render_round_page(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, 
         render_active_round(db, session, round_row)
 
 
+def choice_details_html(question: Dict[str, Any], payload: Dict[str, Any]) -> str:
+    """Your answer and the correct answer of a multiple choice question, with the option text behind the letter."""
+    texts = {str(o["key"]).upper(): str(o["text"]).strip() for o in question.get("options") or []}
+    correct = question.get("correct_answer") or {}
+    expected = str(correct.get("value") or "").strip().upper()
+    if not texts or correct.get("mode") != "answer" or not re.fullmatch(r"[A-F](?:[\s,/]*[A-F])*", expected):
+        return ""
+    picked = payload.get("selected_options") or [payload.get("selected_option") or payload.get("text_answer") or ""]
+
+    def names(keys: str) -> str:
+        found = sorted(set(re.findall(r"[A-F]", keys.upper())))
+        return "\n".join(k if texts.get(k, "").startswith("![") or not texts.get(k) else f"{k}. {texts[k]}" for k in found)
+
+    you, right = names(" ".join(picked)), names(expected)
+    return details_html([{"ok": you == right, "label": "", "actual": you, "expected": right}])
+
+
+def render_check_details(question: Dict[str, Any], payload: Dict[str, Any], feedback: str) -> None:
+    details = choice_details_html(question, payload) or check_details_html(feedback)
+    if details:
+        st.markdown(details, unsafe_allow_html=True)
+    elif feedback:
+        st.markdown(feedback)
+
+
+def render_solution(question: Dict[str, Any], with_images: bool = True) -> None:
+    """The answer images and the explanation, the same on the question page and on the results page."""
+    for img_path in (question.get("images_answer") or []) if with_images else []:
+        show_image(img_path, width="stretch")
+    if question.get("explanation"):
+        with st.container(border=True):
+            st.markdown("**Explanation**")
+            st.markdown(question["explanation"])
+
+
 def check_details_html(feedback: str) -> str:
     """Turn the stored check feedback into one block per item (label, your answer, correct answer)."""
-    esc = html.escape
     items: List[Dict[str, Any]] = []
     for raw in (feedback or "").splitlines():
         if not raw.strip():
@@ -929,11 +971,15 @@ def check_details_html(feedback: str) -> str:
             items.append({"ok": False, "label": "", "actual": m.group(2) or "", "expected": m.group(1), "no_actual": m.group(2) is None})
             continue
         return ""  # unknown format: caller falls back to plain text
-    if not items:
-        return ""
+    return details_html(items) if items else ""
+
+
+def details_html(items: List[Dict[str, Any]]) -> str:
+    esc = html.escape
 
     def line(cls: str, key: str, val: str) -> str:
-        return f"<div class='cd-line {cls}'><span class='k'>{key}</span><span class='v'>{esc(val)}</span></div>"
+        shown = esc(val).replace("\n", "<br>")
+        return f"<div class='cd-line {cls}'><span class='k'>{key}</span><span class='v'>{shown}</span></div>"
 
     out = []
     for it in items:
@@ -1040,16 +1086,8 @@ def render_active_round(db: ExamDB, session: Dict[str, Any], round_row: Dict[str
             st.markdown("<div class='result bad'>✕ Not correct</div>", unsafe_allow_html=True)
         if existing_answer.get("feedback"):
             with st.expander("Check details", expanded=not existing_answer.get("is_correct")):
-                details = check_details_html(existing_answer["feedback"])
-                if details:
-                    st.markdown(details, unsafe_allow_html=True)
-                else:
-                    st.markdown(existing_answer["feedback"])
-        for img_path in q.get("images_answer") or []:
-            show_image(img_path, width="stretch")
-        if q.get("explanation"):
-            with st.expander("Explanation", icon=":material/lightbulb:", expanded=True):
-                st.markdown(q["explanation"])
+                render_check_details(q, existing_answer.get("answer") or {}, existing_answer["feedback"])
+        render_solution(q)
 
     # Sticky action bar
     with st.container(key="actionbar"):
