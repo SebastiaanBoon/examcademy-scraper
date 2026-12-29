@@ -75,6 +75,26 @@ def test_closed_results_do_not_send_their_content(exam):
     assert "because" not in text
 
 
+def test_open_all_and_close_all_only_touch_the_shown_questions(exam):
+    right = {"mode": "answer", "value": "A"}
+    exam.upsert_questions([make_question(c, correct_answer=right, explanation=f"because {c}") for c in ("Q7", "Q8", "Q9")])
+    sid = exam.create_session("s", "x")
+    rid = exam.create_round(sid, 1, ["Q7", "Q8", "Q9"])
+    exam.upsert_answer(round_id=rid, qcode="Q7", answer_payload={"selected_option": "A"},
+                       is_checked=False, is_correct=None, feedback="")
+    app.submit_and_check_round(exam, exam.get_session(sid), {"id": rid}, exam.get_round_questions(rid))
+
+    def opened(at):
+        assert not at.exception
+        text = "\n".join(m.value for m in at.markdown)
+        return [c for c in ("Q7", "Q8", "Q9") if f"because {c}" in text]
+
+    at = run_app(session=sid, round=1)
+    assert opened(at) == []
+    assert opened(at.button(key=f"res_open_{rid}").click().run()) == ["Q8", "Q9"]
+    assert opened(at.button(key=f"res_close_{rid}").click().run()) == []
+
+
 def test_warm_image_cache_reads_every_image(tmp_path):
     folder = tmp_path / "brons" / "images"
     folder.mkdir(parents=True)
@@ -82,3 +102,26 @@ def test_warm_image_cache_reads_every_image(tmp_path):
     app._image_data_uri_cached.cache_clear()
     app.warm_image_cache(str(tmp_path)).join(10)
     assert app._image_data_uri_cached.cache_info().currsize == 1
+
+
+def test_send_queue_of_the_connection_is_raised(monkeypatch):
+    """The fields are private to Streamlit, so an upgrade that renames them has to fail here."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from streamlit.runtime.runtime import Runtime
+    from streamlit.web.server.starlette.starlette_websocket import StarletteSessionClient
+
+    async def limit():
+        client = StarletteSessionClient(SimpleNamespace(headers={}, cookies={}, client=None))
+        manager = SimpleNamespace(get_session_info=lambda _id: SimpleNamespace(client=client))
+        monkeypatch.setattr(app, "get_script_run_ctx", lambda: SimpleNamespace(session_id="s"))
+        monkeypatch.setattr(app.st_runtime, "exists", lambda: True)
+        monkeypatch.setattr(app.st_runtime, "get_instance", lambda: SimpleNamespace(_session_mgr=manager))
+        app.allow_long_send_queue()
+        size = client._send_queue.maxsize
+        await client.aclose()
+        return size
+
+    assert "_session_mgr" in Runtime.__init__.__code__.co_names
+    assert asyncio.run(limit()) == 20000

@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import streamlit as st
+from streamlit import runtime as st_runtime
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 import streamlit.components.v1 as components
 
 from db import ExamDB
@@ -867,7 +869,23 @@ def render_session_page(db: ExamDB, session: Dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------- round: results of a finished round
 
+def allow_long_send_queue(size: int = 20000) -> None:
+    """Streamlit silently stops sending to a browser that has 500 messages waiting, and the page then hangs.
+
+    Opening all questions with their images passes that limit, so raise it for this connection.
+    """
+    ctx = get_script_run_ctx()
+    if ctx is None or not st_runtime.exists():
+        return
+    manager = getattr(st_runtime.get_instance(), "_session_mgr", None)
+    info = manager and manager.get_session_info(ctx.session_id)
+    queue = getattr(info and info.client, "_send_queue", None)
+    if queue is not None:
+        queue._maxsize = max(queue._maxsize, size)
+
+
 def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[str, Any]) -> None:
+    allow_long_send_queue()
     sid = int(session["id"])
     rid = int(round_row["id"])
     st.markdown(breadcrumb_html(session, int(round_row["round_number"])), unsafe_allow_html=True)
@@ -900,11 +918,29 @@ def render_round_results(db: ExamDB, session: Dict[str, Any], round_row: Dict[st
     default = "Wrong" if wrong else "All"
     shown = st.segmented_control("Show", ["All", "Wrong", "Correct"], default=default, key=f"res_filter_{rid}",
                                  label_visibility="collapsed") or "All"
+    rows = []
     for i, q in enumerate(questions, 1):
         state = "wrong" if q["qcode"] in wrong else "correct"
-        if shown == "Wrong" and state != "wrong" or shown == "Correct" and state != "correct":
-            continue
+        if shown == "All" or shown.lower() == state:
+            rows.append((i, q, state))
+    if rows:
+        keys = [result_key(rid, q["qcode"]) for _, q, _ in rows]
+        left, right = st.columns(2)
+        left.button(f"Open all ({len(rows)})", key=f"res_open_{rid}", icon=":material/unfold_more:", width="stretch",
+                    on_click=set_results_open, args=(keys, True))
+        right.button("Close all", key=f"res_close_{rid}", icon=":material/unfold_less:", width="stretch",
+                     on_click=set_results_open, args=(keys, False))
+    for i, q, state in rows:
         render_result_question(rid, i, q, answers.get(q["qcode"], {}), state)
+
+
+def result_key(rid: int, qcode: str) -> str:
+    return f"res_{rid}_{qcode}"
+
+
+def set_results_open(keys: List[str], is_open: bool) -> None:
+    for key in keys:
+        st.session_state[key] = is_open
 
 
 @st.fragment
@@ -912,7 +948,7 @@ def render_result_question(rid: int, i: int, q: Dict[str, Any], answer: Dict[str
     """One question on the results page. Opening it reruns only this fragment, and the content is sent when it opens."""
     topic = q.get("topic") or ""
     label = f"{STATE_ICON[state]} {i}. {q.get('question_number') or q['qcode']}{' · ' + topic if topic else ''}"
-    box = st.expander(label, key=f"res_{rid}_{q['qcode']}", on_change="rerun")
+    box = st.expander(label, key=result_key(rid, q["qcode"]), on_change="rerun")
     with box:
         if not box.open:
             st.caption("Loading...")  # an expander without content cannot be opened
