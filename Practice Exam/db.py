@@ -11,6 +11,8 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from question_fixes import apply_case_fixes
+
 
 def utc_now() -> str:
     return datetime.utcnow().isoformat(timespec="seconds") + "Z"
@@ -189,6 +191,7 @@ class ExamDB:
             self._ensure_column(conn, "questions", "case_missing INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "rounds", "round_type TEXT")
             self._ensure_column(conn, "sessions", "shuffle_options INTEGER NOT NULL DEFAULT 0")
+            apply_case_fixes(conn)
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column_def: str) -> None:
